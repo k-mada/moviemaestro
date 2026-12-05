@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from collections.abc import Coroutine
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, status
@@ -66,7 +66,6 @@ class RefreshUserResponse(BaseModel):
 
 class VultureSnapshotRequest(BaseModel):
     job_id: UUID
-    source: Literal["live", "wayback"] = "live"
 
 
 class StartResponse(BaseModel):
@@ -227,11 +226,10 @@ async def scrape_user(payload: ScrapeUserRequest) -> StartResponse:
 )
 async def vulture_snapshot(payload: VultureSnapshotRequest) -> StartResponse:
     log.info(
-        "vulture-snapshot request received: job_id=%s source=%s",
+        "vulture-snapshot request received: job_id=%s",
         payload.job_id,
-        payload.source,
     )
     return _track(
         payload.job_id,
-        snapshot_job.run(get_supabase(), payload.job_id, source=payload.source),
+        snapshot_job.run(get_supabase(), payload.job_id),
     )

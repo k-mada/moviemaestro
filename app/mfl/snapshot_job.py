@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import logging
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -20,7 +20,6 @@ from app.mfl.player_matching import KnownPlayer, match_players
 from app.mfl.vulture_feed import (
     FEED_URL,
     HUB_URL,
-    WAYBACK_CAPTURES,
     FeedFormatError,
     FeedRow,
     ParsedFeed,
@@ -116,8 +115,8 @@ def _matched_updates(
     captured_at: datetime,
     snapshot_times: dict[int, datetime],
 ) -> list[dict[str, Any]]:
-    """Feeds can load out of order (wayback after live): the current name and league
-    follow the latest capture, and first_seen follows the earliest."""
+    """Captures can load out of order: the current name and league follow the latest
+    capture, and first_seen follows the earliest."""
     updates = []
     for pid, row in zip(assignments, rows):
         if pid is None:
@@ -312,16 +311,10 @@ async def _hub_updated_on(client: httpx.AsyncClient) -> date | None:
     return updated_on
 
 
-async def _fetch_feeds(client: httpx.AsyncClient, source: Source) -> AsyncIterator[FetchedFeed]:
-    if source == "live":
-        resp = await _get(client, FEED_URL)
-        captured_at = datetime.now(timezone.utc)
-        yield FetchedFeed(resp.content, "live", FEED_URL, captured_at, await _hub_updated_on(client))
-        return
-    for capture in WAYBACK_CAPTURES:
-        resp = await _get(client, capture.url)
-        captured_at = datetime.strptime(capture.timestamp, "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
-        yield FetchedFeed(resp.content, "wayback", capture.url, captured_at, capture.vulture_updated_on)
+async def _fetch_live(client: httpx.AsyncClient) -> FetchedFeed:
+    resp = await _get(client, FEED_URL)
+    captured_at = datetime.now(timezone.utc)
+    return FetchedFeed(resp.content, "live", FEED_URL, captured_at, await _hub_updated_on(client))
 
 
 def _client(http: httpx.AsyncClient | None) -> AbstractAsyncContextManager[httpx.AsyncClient]:
@@ -332,33 +325,32 @@ async def run(
     supabase: Client,
     job_id: UUID,
     *,
-    source: Source,
     http: httpx.AsyncClient | None = None,
 ) -> None:
-    """Fetch the live feed (or every Wayback capture) and store each as a snapshot.
-    Spawned as a background task; all outcomes land in the mflv_jobs row."""
+    """Fetch the live feed and store it as a snapshot. Spawned as a background task;
+    all outcomes land in the mflv_jobs row."""
     state = JobState(supabase, job_id, table=JOBS_TABLE)
     counts = {"stored": 0, "duplicates": 0, "players": 0, "skipped": 0}
-    log.info("vulture snapshot job %s starting (source=%s)", job_id, source)
+    log.info("vulture snapshot job %s starting", job_id)
     try:
         state.set_phase("store", **counts)
         _raise_if_cancelled(state)
         async with _client(http) as client:
-            async for fetched in _fetch_feeds(client, source):
-                _raise_if_cancelled(state)
-                parsed = await asyncio.to_thread(parse_feed, fetched.raw)
-                outcome, snapshot_id = await asyncio.to_thread(
-                    _store, supabase, fetched, parsed, str(job_id), state
-                )
-                if outcome == "duplicate":
-                    counts["duplicates"] += 1
-                    state.append_log(f"{fetched.source_url}: duplicate of a stored snapshot")
-                else:
-                    counts["stored"] += 1
-                    counts["players"] += len(parsed.rows)
-                    counts["skipped"] += parsed.skipped
-                    state.append_log(f"{fetched.source_url}: stored snapshot {snapshot_id}")
-                state.update_progress("store", **counts)
+            fetched = await _fetch_live(client)
+            _raise_if_cancelled(state)
+            parsed = await asyncio.to_thread(parse_feed, fetched.raw)
+            outcome, snapshot_id = await asyncio.to_thread(
+                _store, supabase, fetched, parsed, str(job_id), state
+            )
+            if outcome == "duplicate":
+                counts["duplicates"] += 1
+                state.append_log(f"{fetched.source_url}: duplicate of a stored snapshot")
+            else:
+                counts["stored"] += 1
+                counts["players"] += len(parsed.rows)
+                counts["skipped"] += parsed.skipped
+                state.append_log(f"{fetched.source_url}: stored snapshot {snapshot_id}")
+            state.update_progress("store", **counts)
         state.complete()
     except JobCancelled:
         state.mark_cancelled()

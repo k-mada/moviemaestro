@@ -8,7 +8,7 @@ Pulls user film ratings via [letterboxdpy](https://github.com/nmcassa/letterboxd
 
 - `GET /healthz` — liveness probe
 - `POST /start` — kicks off a refresh job. Bearer auth via `WORKER_SHARED_SECRET`. Body `{ "job_id": "<uuid>" }`. Returns 202.
-- `POST /mfl/vulture-snapshot` — stores a snapshot of Vulture's Movie Fantasy League leaderboard. Bearer auth. Body `{ "job_id": "<uuid>", "source": "live" | "wayback" }`. Returns 202. See `AGENTS.md`.
+- `POST /mfl/vulture-snapshot` — stores a snapshot of Vulture's Movie Fantasy League leaderboard. Bearer auth. Body `{ "job_id": "<uuid>" }`. Returns 202. See `AGENTS.md`.
 
 ## Local development
 

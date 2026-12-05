@@ -13,7 +13,7 @@ import httpx
 
 from app.mfl import snapshot_job
 from app.mfl.snapshot_job import FetchedFeed, store_snapshot
-from app.mfl.vulture_feed import FEED_URL, HUB_URL, WAYBACK_CAPTURES, parse_feed
+from app.mfl.vulture_feed import FEED_URL, HUB_URL, parse_feed
 from app.pipeline import job_state
 from tests.fakes import FakeSupabase
 
@@ -106,7 +106,7 @@ class _Crashy:
 async def test_stores_snapshot_players_and_raw():
     sb = _sb(JOB)
 
-    await snapshot_job.run(sb, JOB, source="live", http=_live_client())
+    await snapshot_job.run(sb, JOB, http=_live_client())
 
     assert [u["path"] for u in sb.uploads] == [f"vulture/{SAMPLE_HASH}.json.gz"]
     assert sb.uploads[0]["bucket"] == "mflv-raw"
@@ -144,7 +144,7 @@ async def test_hub_failure_is_not_fatal():
     sb = _sb(JOB)
     client = _client({FEED_URL: httpx.Response(200, content=SAMPLE), HUB_URL: httpx.Response(500)})
 
-    await snapshot_job.run(sb, JOB, source="live", http=client)
+    await snapshot_job.run(sb, JOB, http=client)
 
     [snap] = _rows(sb, "mflv_snapshots")
     assert snap["vulture_updated_on"] is None
@@ -154,8 +154,8 @@ async def test_hub_failure_is_not_fatal():
 async def test_second_identical_fetch_is_duplicate():
     sb = _sb(JOB, JOB_2)
 
-    await snapshot_job.run(sb, JOB, source="live", http=_live_client())
-    await snapshot_job.run(sb, JOB_2, source="live", http=_live_client())
+    await snapshot_job.run(sb, JOB, http=_live_client())
+    await snapshot_job.run(sb, JOB_2, http=_live_client())
 
     assert len(_rows(sb, "mflv_snapshots")) == 1
     assert len(sb.uploads) == 1
@@ -192,7 +192,7 @@ async def test_loading_snapshot_is_replaced_on_retry():
         {"snapshot_id": 2, "player_id": 11, "display_name": "orphan", "score": 0},
     ]
 
-    await snapshot_job.run(sb, JOB, source="live", http=_live_client())
+    await snapshot_job.run(sb, JOB, http=_live_client())
 
     snaps = _rows(sb, "mflv_snapshots")
     assert [s["id"] for s in snaps if s["content_hash"] == SAMPLE_HASH] == [3]
@@ -271,7 +271,7 @@ def test_ambiguous_rows_are_one_aggregated_error():
 async def test_http_error_fails_job_without_snapshot():
     sb = _sb(JOB)
 
-    await snapshot_job.run(sb, JOB, source="live", http=_live_client(httpx.Response(503)))
+    await snapshot_job.run(sb, JOB, http=_live_client(httpx.Response(503)))
 
     assert sb.get_refresh_job(JOB, table="mflv_jobs")["status"] == "failed"
     assert _rows(sb, "mflv_snapshots") == []
@@ -282,39 +282,13 @@ async def test_html_body_fails_job_without_snapshot():
     sb = _sb(JOB)
     html = httpx.Response(200, text="<html><body>Access denied</body></html>")
 
-    await snapshot_job.run(sb, JOB, source="live", http=_live_client(html))
+    await snapshot_job.run(sb, JOB, http=_live_client(html))
 
     job = sb.get_refresh_job(JOB, table="mflv_jobs")
     assert job["status"] == "failed"
     assert "not valid JSON" in job["errors"][-1]["error"]
     assert _rows(sb, "mflv_snapshots") == []
     assert sb.uploads == []
-
-
-async def test_wayback_stores_three_with_update_dates():
-    sb = _sb(JOB)
-    routes = {
-        c.url: httpx.Response(200, content=json.dumps(
-            [{**SAMPLE_ROWS[0], "score": i}, *SAMPLE_ROWS[1:]]
-        ).encode())
-        for i, c in enumerate(WAYBACK_CAPTURES)
-    }
-
-    await snapshot_job.run(sb, JOB, source="wayback", http=_client(routes))
-
-    snaps = _rows(sb, "mflv_snapshots")
-    assert [s["source"] for s in snaps] == ["wayback"] * 3
-    assert [s["source_url"] for s in snaps] == [c.url for c in WAYBACK_CAPTURES]
-    assert [s["vulture_updated_on"] for s in snaps] == [
-        c.vulture_updated_on.isoformat() for c in WAYBACK_CAPTURES
-    ]
-    assert snaps[0]["captured_at"] == "2026-10-23T08:34:12+00:00"
-    assert all(s["load_status"] == "complete" for s in snaps)
-    assert len(_rows(sb, "mflv_players")) == N
-    job = sb.get_refresh_job(JOB, table="mflv_jobs")
-    assert job["status"] == "completed"
-    assert job["progress"]["store"]["stored"] == 3
-    _assert_no_dangling(sb)
 
 
 def test_batches_and_pages_past_batch_size(monkeypatch):
@@ -402,7 +376,7 @@ async def test_cancel_before_run_writes_nothing():
     sb = _sb(JOB)
     sb.set_refresh_job_status(JOB, "cancelled", table="mflv_jobs")
 
-    await snapshot_job.run(sb, JOB, source="live", http=_live_client())
+    await snapshot_job.run(sb, JOB, http=_live_client())
 
     job = sb.get_refresh_job(JOB, table="mflv_jobs")
     assert job["status"] == "cancelled"
@@ -417,7 +391,7 @@ async def test_cancel_mid_store_stops_writing(monkeypatch):
     sb = _sb(JOB)
 
     await snapshot_job.run(
-        _CancelAfterFirstPlayersBatch(sb, JOB), JOB, source="live", http=_live_client()
+        _CancelAfterFirstPlayersBatch(sb, JOB), JOB, http=_live_client()
     )
 
     assert len(_rows(sb, "mflv_players")) == 2
@@ -436,7 +410,7 @@ async def test_store_heartbeats_the_job_row_between_batches(monkeypatch):
     monkeypatch.setattr(job_state, "PROGRESS_FLUSH_EVERY_ITEMS", 1)
     sb = _sb(JOB)
 
-    await snapshot_job.run(sb, JOB, source="live", http=_live_client())
+    await snapshot_job.run(sb, JOB, http=_live_client())
 
     batch_inserts = [
         i for i, w in enumerate(sb.writes)
