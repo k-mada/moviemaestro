@@ -1,0 +1,80 @@
+import time
+
+from app.mfl.player_matching import KnownPlayer, match_players
+from app.mfl.vulture_feed import FeedRow
+
+
+def row(name, films, league=None):
+    return FeedRow(
+        display_name=name,
+        league_name=league,
+        score=0,
+        ranking=None,
+        films=tuple(sorted(films)),
+        is_vulture_staff=False,
+        is_podcaster=False,
+    )
+
+
+def player(pid, name, films):
+    return KnownPlayer(id=pid, display_name=name, films=tuple(sorted(films)))
+
+
+def test_exact_match():
+    result = match_players([row("Ann", ["a", "b"])], [player(1, "Ann", ["a", "b"])])
+    assert result.assignments == [1]
+    assert result.ambiguous == []
+
+
+def test_league_change_keeps_id():
+    known = [player(7, "Ann", ["a", "b"])]
+    result = match_players([row("Ann", ["a", "b"], league="New League")], known)
+    assert result.assignments == [7]
+
+
+def test_rename_matched_by_unique_film_set():
+    result = match_players([row("Annie", ["a", "b"])], [player(1, "Ann", ["a", "b"])])
+    assert result.assignments == [1]
+    assert result.ambiguous == []
+
+
+def test_duplicate_film_sets_do_not_match_by_films():
+    rows = [row("X", ["a", "b"]), row("Y", ["a", "b"])]
+    result = match_players(rows, [player(1, "Ann", ["a", "b"])])
+    assert result.assignments == [None, None]
+    assert result.ambiguous == [0, 1]
+
+
+def test_two_rows_cannot_claim_one_player():
+    rows = [row("Ann", ["a"]), row("Ann", ["b"])]
+    result = match_players(rows, [player(1, "Ann", ["a"])])
+    assert result.assignments == [1, None]
+    assert result.ambiguous == []
+
+
+def test_name_only_match_when_films_changed_and_unique():
+    result = match_players([row("Ann", ["z"])], [player(1, "Ann", ["a"])])
+    assert result.assignments == [1]
+
+
+def test_unknown_row_is_new_and_not_ambiguous():
+    result = match_players([row("Zed", ["q"])], [player(1, "Ann", ["a"])])
+    assert result.assignments == [None]
+    assert result.ambiguous == []
+
+
+def test_duplicate_players_make_row_ambiguous():
+    known = [player(1, "Ann", ["a"]), player(2, "Bob", ["a"])]
+    result = match_players([row("Cy", ["a"])], known)
+    assert result.assignments == [None]
+    assert result.ambiguous == [0]
+
+
+def test_31k_rows_are_fast():
+    n = 31_000
+    rows = [row(f"n{i}", [f"f{i}", f"g{i % 50}"]) for i in range(n)]
+    known = [player(i, f"n{i}", [f"f{i}", f"g{i % 50}"]) for i in range(n)]
+    start = time.perf_counter()
+    result = match_players(rows, known)
+    assert time.perf_counter() - start < 2
+    assert result.assignments == list(range(n))
