@@ -41,9 +41,11 @@ cp -rf source dest          # NOT: cp -r source dest
 `POST /mfl/vulture-snapshot` (bearer `WORKER_SHARED_SECRET`, body `{ "job_id": "<uuid>", "source": "live" | "wayback" }`, `source` defaults to `live`) returns `202 { job_id, status }` and runs `app/mfl/snapshot_job.run` in the background. bpdiscord inserts the `mflv_jobs` row first; the job reports through it with `JobState(..., table="mflv_jobs")`, phase `store`.
 
 - `live` fetches Vulture's leaderboard feed plus the hub page for its "Updated" date (hub failure only leaves `vulture_updated_on` null). `wayback` stores each capture in `WAYBACK_CAPTURES`, in order.
-- Each fetched body is keyed by the SHA-256 of its decoded JSON. A `complete` snapshot with that hash makes the fetch a `duplicate`; a `loading` one (an earlier run crashed) is deleted with its rows and loaded again.
-- Writes: raw gzip to the private `mflv-raw` bucket at `vulture/<hash>.json.gz`, then `mflv_snapshots` (`loading`), new `mflv_players`, `mflv_player_aliases`, `mflv_snapshot_players`, then `load_status='complete'`, and only then the matched players' `display_name` / `league_name` / `last_seen_snapshot_id`. No existing player ever points at a `loading` snapshot, so the retry delete stays safe.
-- Feed rows map to stable player ids through `app/mfl/player_matching.py`; an ambiguous row becomes a new player and a `match` error on the job.
+- Each fetched body is keyed by the SHA-256 of its decoded JSON. A `complete` snapshot with that hash makes the fetch a `duplicate`.
+- Otherwise every `loading` snapshot (left by a crashed run, whatever its hash) is deleted first: its `mflv_snapshot_players`, aliases and players whose `first_seen_snapshot_id` is it, then the row. This relies on bpdiscord allowing only one snapshot job, of either kind, to run at a time.
+- Writes: raw gzip to the private `mflv-raw` bucket at `vulture/<hash>.json.gz`, then `mflv_snapshots` (`loading`), new `mflv_players`, `mflv_player_aliases`, `mflv_snapshot_players`, then `load_status='complete'`, and only then the matched players. No existing player ever points at a `loading` snapshot, so the delete stays safe.
+- Captures can load out of order (wayback after live). A matched player takes the new `display_name` / `league_name` / `last_seen_snapshot_id` only if the snapshot's `captured_at` is later than its current last-seen snapshot's, and takes it as `first_seen_snapshot_id` only if earlier than its current first-seen snapshot's.
+- Feed rows map to stable player ids through `app/mfl/player_matching.py`. Ambiguous rows become new players and one aggregated `match` error on the job (count plus the first 20 names).
 
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:ca08a54f -->
 ## Beads Issue Tracker

@@ -22,6 +22,7 @@ from app.mfl.vulture_feed import (
     HUB_URL,
     WAYBACK_CAPTURES,
     FeedFormatError,
+    FeedRow,
     ParsedFeed,
     parse_feed,
     parse_hub_updated_on,
@@ -71,30 +72,59 @@ def _find_snapshot(supabase: Client, content_hash: str) -> dict[str, Any] | None
     return resp.data[0] if resp.data else None
 
 
-def _delete_loading_snapshot(supabase: Client, snapshot_id: int) -> None:
-    # Aliases of matched players also point at this snapshot, and that FK does not cascade.
-    supabase.table("mflv_snapshot_players").delete().eq("snapshot_id", snapshot_id).execute()
-    supabase.table("mflv_player_aliases").delete().eq("first_seen_snapshot_id", snapshot_id).execute()
-    supabase.table("mflv_players").delete().eq("first_seen_snapshot_id", snapshot_id).execute()
-    supabase.table("mflv_snapshots").delete().eq("id", snapshot_id).execute()
-
-
-def _load_known_players(supabase: Client) -> list[dict[str, Any]]:
-    players: list[dict[str, Any]] = []
+def _select_all(supabase: Client, table: str, cols: str, **eq: Any) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
     start = 0
     while True:
-        page = (
-            supabase.table("mflv_players")
-            .select("id,display_name,league_name,films,first_seen_snapshot_id")
-            .order("id")
-            .range(start, start + BATCH_SIZE - 1)
-            .execute()
-            .data
-        )
-        players.extend(page)
-        if len(page) < BATCH_SIZE:
-            return players
+        query = supabase.table(table).select(cols)
+        for col, val in eq.items():
+            query = query.eq(col, val)
+        page = query.order("id").range(start, start + BATCH_SIZE - 1).execute().data
+        if not page:
+            return rows
+        rows.extend(page)
         start += BATCH_SIZE
+
+
+def _delete_loading_snapshots(supabase: Client) -> None:
+    for snap in _select_all(supabase, "mflv_snapshots", "id", load_status="loading"):
+        snapshot_id = snap["id"]
+        supabase.table("mflv_snapshot_players").delete().eq("snapshot_id", snapshot_id).execute()
+        # Aliases of matched players also point at this snapshot, and that FK does not cascade.
+        supabase.table("mflv_player_aliases").delete().eq("first_seen_snapshot_id", snapshot_id).execute()
+        supabase.table("mflv_players").delete().eq("first_seen_snapshot_id", snapshot_id).execute()
+        supabase.table("mflv_snapshots").delete().eq("id", snapshot_id).execute()
+
+
+def _matched_updates(
+    known_rows: dict[int, dict[str, Any]],
+    assignments: Sequence[int | None],
+    rows: Sequence[FeedRow],
+    snapshot_id: int,
+    captured_at: datetime,
+    snapshot_times: dict[int, datetime],
+) -> list[dict[str, Any]]:
+    """Feeds can load out of order (wayback after live): the current name and league
+    follow the latest capture, and first_seen follows the earliest."""
+    updates = []
+    for pid, row in zip(assignments, rows):
+        if pid is None:
+            continue
+        current = known_rows[pid]
+        last_seen_at = snapshot_times.get(current["last_seen_snapshot_id"])
+        first_seen_at = snapshot_times.get(current["first_seen_snapshot_id"])
+        update = dict(current)
+        if last_seen_at is None or captured_at > last_seen_at:
+            update.update(
+                display_name=row.display_name,
+                league_name=row.league_name,
+                last_seen_snapshot_id=snapshot_id,
+            )
+        if first_seen_at is None or captured_at < first_seen_at:
+            update["first_seen_snapshot_id"] = snapshot_id
+        if update != current:
+            updates.append(update)
+    return updates
 
 
 def _insert_new_players(
@@ -125,8 +155,7 @@ def _store(
     existing = _find_snapshot(supabase, parsed.content_hash)
     if existing is not None and existing["load_status"] == "complete":
         return "duplicate", None
-    if existing is not None:
-        _delete_loading_snapshot(supabase, existing["id"])
+    _delete_loading_snapshots(supabase)
 
     raw_path = f"vulture/{parsed.content_hash}.json.gz"
     supabase.storage.from_(RAW_BUCKET).upload(
@@ -155,14 +184,27 @@ def _store(
         .data[0]["id"]
     )
 
-    known_rows = {r["id"]: r for r in _load_known_players(supabase)}
+    known_rows = {
+        r["id"]: r
+        for r in _select_all(
+            supabase,
+            "mflv_players",
+            "id,display_name,league_name,films,first_seen_snapshot_id,last_seen_snapshot_id",
+        )
+    }
     known = [
         KnownPlayer(r["id"], r["display_name"], tuple(sorted(r["films"])))
         for r in known_rows.values()
     ]
     result = match_players(parsed.rows, known)
-    for i in result.ambiguous:
-        state.add_error("match", parsed.rows[i].display_name, "ambiguous match; created new player")
+    if result.ambiguous:
+        names = [parsed.rows[i].display_name for i in result.ambiguous]
+        more = f" (+{len(names) - 20} more)" if len(names) > 20 else ""
+        state.add_error(
+            "match",
+            "ambiguous rows",
+            f"{len(names)} ambiguous matches; created new players for: {', '.join(names[:20])}{more}",
+        )
 
     new_rows = [i for i, pid in enumerate(result.assignments) if pid is None]
     new_ids = _insert_new_players(supabase, parsed, new_rows, snapshot_id)
@@ -200,17 +242,14 @@ def _store(
 
     supabase.table("mflv_snapshots").update({"load_status": "complete"}).eq("id", snapshot_id).execute()
 
+    snapshot_times = {
+        r["id"]: datetime.fromisoformat(r["captured_at"])
+        for r in _select_all(supabase, "mflv_snapshots", "id,captured_at", load_status="complete")
+    }
+    matched = _matched_updates(
+        known_rows, result.assignments, parsed.rows, snapshot_id, fetched.captured_at, snapshot_times
+    )
     # Upsert on id carries every NOT NULL column so the INSERT half passes; it never inserts.
-    matched = [
-        {
-            **known_rows[pid],
-            "display_name": row.display_name,
-            "league_name": row.league_name,
-            "last_seen_snapshot_id": snapshot_id,
-        }
-        for pid, row in zip(result.assignments, parsed.rows)
-        if pid is not None
-    ]
     for chunk in _batches(matched):
         supabase.table("mflv_players").upsert(list(chunk), on_conflict="id").execute()
 
@@ -221,7 +260,8 @@ def store_snapshot(
     supabase: Client, fetched: FetchedFeed, job_id: str
 ) -> tuple[StoreOutcome, int | None]:
     """Store one fetched feed. Returns ("duplicate", None) when a complete snapshot
-    already holds this content; replaces a half-loaded one. Raises FeedFormatError."""
+    already holds this content. Deletes every half-loaded snapshot first, which is safe
+    because at most one snapshot job runs at a time. Raises FeedFormatError."""
     state = JobState(supabase, job_id, table=JOBS_TABLE)
     return _store(supabase, fetched, parse_feed(fetched.raw), job_id, state)
 
