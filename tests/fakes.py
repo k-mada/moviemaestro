@@ -13,6 +13,11 @@ Supported per-table operations:
   .table(name).update(payload).eq("id", uuid).execute()
   .table(name).update(payload).eq(...).is_("col", "null").execute()
   .table(name).upsert(rows).execute()  # ignores on_conflict; PK-equivalent dedupe
+  .table(name).upsert(rows, on_conflict=..., ignore_duplicates=True).execute()
+  .table(name).insert(rows).execute()  # assigns incrementing ids on bigserial tables
+  .table(name).select("*").order("id").range(a, b).execute()
+  .table(name).delete().eq(col, val).execute()
+  .storage.from_(bucket).upload(path, data, file_options)  # recorded in .uploads
   .rpc(fn).execute()
 
 Built-in RPC stubs:
@@ -31,6 +36,8 @@ from uuid import UUID
 # Mirrors the RPC's identity guard: only a real, non-zero TMDB movie/tv id.
 _TMDB_ID = re.compile(r"/(movie|tv)/[1-9][0-9]*/?$")
 
+_BIGSERIAL_TABLES = {"mflv_snapshots", "mflv_players"}
+
 
 @dataclass
 class _Resp:
@@ -46,7 +53,15 @@ class FakeSupabase:
             "UserRatings": [],
             "Films": [],
             "refresh_jobs": [],
+            "mflv_jobs": [],
+            "mflv_snapshots": [],
+            "mflv_players": [],
+            "mflv_player_aliases": [],
+            "mflv_snapshot_players": [],
         }
+        self.uploads: list[dict[str, Any]] = []
+        self._last_ids: dict[str, int] = {}
+        self.storage = _Storage(self)
         # RPC stubs: name -> callable returning data
         self.rpcs: dict[str, Any] = {
             "get_missing_films": lambda: [],
@@ -233,6 +248,8 @@ class _Table:
     _action: str | None = None
     _payload: Any = None
     _on_conflict: str | None = None
+    _ignore_duplicates: bool = False
+    _range: tuple[int, int] | None = None
 
     # query builders
     def select(self, cols: str = "*") -> "_Table":
@@ -245,10 +262,26 @@ class _Table:
         self._payload = payload
         return self
 
-    def upsert(self, payload, on_conflict: str | None = None) -> "_Table":
+    def upsert(
+        self, payload, on_conflict: str | None = None, ignore_duplicates: bool = False
+    ) -> "_Table":
         self._action = "upsert"
         self._payload = payload
         self._on_conflict = on_conflict
+        self._ignore_duplicates = ignore_duplicates
+        return self
+
+    def insert(self, payload) -> "_Table":
+        self._action = "insert"
+        self._payload = payload
+        return self
+
+    def delete(self) -> "_Table":
+        self._action = "delete"
+        return self
+
+    def range(self, start: int, end: int) -> "_Table":
+        self._range = (start, end)
         return self
 
     def eq(self, col: str, val: Any) -> "_Table":
@@ -293,6 +326,10 @@ class _Table:
 
     def execute(self):
         rows = self.sb.tables.setdefault(self.name, [])
+        if self.name in _BIGSERIAL_TABLES:
+            # Like a sequence, never hand out an id seen before, even after a delete.
+            seen = max((r["id"] for r in rows), default=0)
+            self.sb._last_ids[self.name] = max(seen, self.sb._last_ids.get(self.name, 0))
 
         if self._action == "select":
             matched = [r for r in rows if all(f.matches(r) for f in self._filters)]
@@ -300,6 +337,8 @@ class _Table:
                 # None sorts last so callers don't accidentally page through it.
                 matched.sort(key=lambda r: (r.get(self._order_by) is None,
                                             r.get(self._order_by)))
+            if self._range is not None:
+                matched = matched[self._range[0] : self._range[1] + 1]
             if self._limit is not None:
                 matched = matched[: self._limit]
             if self._maybe_single:
@@ -332,7 +371,7 @@ class _Table:
                         break
                 if idx is None:
                     rows.append(dict(new_row))
-                else:
+                elif not self._ignore_duplicates:
                     rows[idx].update(new_row)
             self.sb.writes.append({
                 "table": self.name, "op": "upsert",
@@ -340,7 +379,50 @@ class _Table:
             })
             return _Resp(data=payload)
 
+        if self._action == "insert":
+            payload = self._payload if isinstance(self._payload, list) else [self._payload]
+            inserted = []
+            for new_row in payload:
+                row = dict(new_row)
+                if self.name in _BIGSERIAL_TABLES and "id" not in row:
+                    row["id"] = self.sb._last_ids[self.name] + 1
+                    self.sb._last_ids[self.name] = row["id"]
+                rows.append(row)
+                inserted.append(dict(row))
+            self.sb.writes.append({"table": self.name, "op": "insert", "rows_count": len(payload)})
+            return _Resp(data=inserted)
+
+        if self._action == "delete":
+            deleted = [r for r in rows if all(f.matches(r) for f in self._filters)]
+            gone = {id(r) for r in deleted}
+            rows[:] = [r for r in rows if id(r) not in gone]
+            self.sb.writes.append({
+                "table": self.name, "op": "delete",
+                "filters": [(f.col, f.op, f.val) for f in self._filters],
+                "matched": len(deleted),
+            })
+            return _Resp(data=deleted)
+
         raise NotImplementedError(f"action {self._action} not supported on fake")
+
+
+@dataclass
+class _Bucket:
+    sb: FakeSupabase
+    name: str
+
+    def upload(self, path: str, file: bytes, file_options: dict | None = None) -> None:
+        self.sb.uploads.append(
+            {"bucket": self.name, "path": path, "data": file, "file_options": dict(file_options or {})}
+        )
+
+
+@dataclass
+class _Storage:
+    sb: FakeSupabase
+
+    def from_(self, bucket: str) -> _Bucket:
+        return _Bucket(self.sb, bucket)
 
 
 @dataclass
