@@ -1,6 +1,7 @@
 import asyncio
 import logging
-from typing import Annotated
+from collections.abc import Coroutine
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, status
@@ -8,6 +9,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
 from app.db import get_supabase
+from app.mfl import snapshot_job
 from app.pipeline import backfill_years, orchestrator, user_rss
 from app.settings import Settings, get_settings
 
@@ -62,6 +64,11 @@ class RefreshUserResponse(BaseModel):
     upserted: int
 
 
+class VultureSnapshotRequest(BaseModel):
+    job_id: UUID
+    source: Literal["live", "wayback"] = "live"
+
+
 class StartResponse(BaseModel):
     job_id: UUID
     status: str
@@ -106,15 +113,22 @@ async def _spawn(
     Cross-process safety lives in the SQL partial unique indexes on
     refresh_jobs and user_scrape_jobs, which bpdiscord catches at INSERT.
     """
+    return _track(
+        job_id,
+        orchestrator.run(get_supabase(), job_id, table=table, lbusername=lbusername),
+    )
+
+
+def _track(job_id: UUID, coro: Coroutine[Any, Any, None]) -> StartResponse:
+    """Run `coro` as a background task held in _background_tasks, unless a task
+    for job_id is already running in this process (then `coro` is closed unrun)."""
     existing = _active_jobs.get(job_id)
     if existing is not None and not existing.done():
+        coro.close()
         log.info("spawn ignored — job already running in this process: %s", job_id)
         return StartResponse(job_id=job_id, status="already_running")
 
-    supabase = get_supabase()
-    task = asyncio.create_task(
-        orchestrator.run(supabase, job_id, table=table, lbusername=lbusername)
-    )
+    task = asyncio.create_task(coro)
     _background_tasks.add(task)
     _active_jobs[job_id] = task
 
@@ -202,4 +216,22 @@ async def scrape_user(payload: ScrapeUserRequest) -> StartResponse:
         payload.job_id,
         table="user_scrape_jobs",
         lbusername=payload.lbusername,
+    )
+
+
+@app.post(
+    "/mfl/vulture-snapshot",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=StartResponse,
+    dependencies=[Depends(require_worker_secret)],
+)
+async def vulture_snapshot(payload: VultureSnapshotRequest) -> StartResponse:
+    log.info(
+        "vulture-snapshot request received: job_id=%s source=%s",
+        payload.job_id,
+        payload.source,
+    )
+    return _track(
+        payload.job_id,
+        snapshot_job.run(get_supabase(), payload.job_id, source=payload.source),
     )

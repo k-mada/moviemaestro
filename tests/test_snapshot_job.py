@@ -1,0 +1,282 @@
+"""Tests for the Vulture snapshot job (app/mfl/snapshot_job.py)."""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import UUID
+
+import httpx
+
+from app.mfl import snapshot_job
+from app.mfl.snapshot_job import FetchedFeed, store_snapshot
+from app.mfl.vulture_feed import FEED_URL, HUB_URL, WAYBACK_CAPTURES, parse_feed
+from tests.fakes import FakeSupabase
+
+SAMPLE = (Path(__file__).parent / "fixtures" / "vulture_feed_sample.json").read_bytes()
+SAMPLE_HASH = hashlib.sha256(SAMPLE).hexdigest()
+SAMPLE_ROWS = json.loads(SAMPLE)
+PARSED = parse_feed(SAMPLE)
+N = len(PARSED.rows)
+HUB_HTML = "<h2>Leaderboard</h2><p>Updated December 1, 2026</p>"
+JOB = UUID("11111111-2222-3333-4444-555555555555")
+JOB_2 = UUID("66666666-7777-8888-9999-000000000000")
+
+
+def _sb(*job_ids: UUID) -> FakeSupabase:
+    sb = FakeSupabase()
+    for job_id in job_ids:
+        sb.insert_refresh_job(job_id, table="mflv_jobs")
+    return sb
+
+
+def _client(routes: dict[str, httpx.Response]) -> httpx.AsyncClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return routes.get(str(request.url), httpx.Response(404))
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+def _live_client(feed: httpx.Response | None = None) -> httpx.AsyncClient:
+    return _client(
+        {
+            FEED_URL: feed or httpx.Response(200, content=SAMPLE),
+            HUB_URL: httpx.Response(200, text=HUB_HTML),
+        }
+    )
+
+
+def _fetched(rows: list[dict]) -> FetchedFeed:
+    return FetchedFeed(
+        raw=json.dumps(rows).encode(),
+        source="live",
+        source_url=FEED_URL,
+        captured_at=datetime(2026, 12, 1, tzinfo=timezone.utc),
+        vulture_updated_on=None,
+    )
+
+
+def _rows(sb: FakeSupabase, table: str) -> list[dict]:
+    return sb.tables.get(table, [])
+
+
+async def test_stores_snapshot_players_and_raw():
+    sb = _sb(JOB)
+
+    await snapshot_job.run(sb, JOB, source="live", http=_live_client())
+
+    assert [u["path"] for u in sb.uploads] == [f"vulture/{SAMPLE_HASH}.json.gz"]
+    assert sb.uploads[0]["bucket"] == "mflv-raw"
+    assert gzip.decompress(sb.uploads[0]["data"]) == SAMPLE
+
+    [snap] = _rows(sb, "mflv_snapshots")
+    assert snap["load_status"] == "complete"
+    assert snap["content_hash"] == SAMPLE_HASH
+    assert snap["source"] == "live"
+    assert snap["source_url"] == FEED_URL
+    assert snap["vulture_updated_on"] == "2026-12-01"
+    assert snap["player_count"] == N
+    assert snap["raw_path"] == f"vulture/{SAMPLE_HASH}.json.gz"
+    assert snap["job_id"] == str(JOB)
+
+    players = _rows(sb, "mflv_snapshot_players")
+    assert len(players) == N
+    assert {p["display_name"] for p in players} == {r.display_name for r in PARSED.rows}
+    assert all(p["snapshot_id"] == snap["id"] for p in players)
+    assert len(_rows(sb, "mflv_players")) == N
+    assert len(_rows(sb, "mflv_player_aliases")) == N
+
+    job = sb.get_refresh_job(JOB, table="mflv_jobs")
+    assert job["status"] == "completed"
+    assert job["progress"]["store"] == {
+        "stored": 1,
+        "duplicates": 0,
+        "players": N,
+        "skipped": PARSED.skipped,
+    }
+
+
+async def test_hub_failure_is_not_fatal():
+    sb = _sb(JOB)
+    client = _client({FEED_URL: httpx.Response(200, content=SAMPLE), HUB_URL: httpx.Response(500)})
+
+    await snapshot_job.run(sb, JOB, source="live", http=client)
+
+    [snap] = _rows(sb, "mflv_snapshots")
+    assert snap["vulture_updated_on"] is None
+    assert sb.get_refresh_job(JOB, table="mflv_jobs")["status"] == "completed"
+
+
+async def test_second_identical_fetch_is_duplicate():
+    sb = _sb(JOB, JOB_2)
+
+    await snapshot_job.run(sb, JOB, source="live", http=_live_client())
+    await snapshot_job.run(sb, JOB_2, source="live", http=_live_client())
+
+    assert len(_rows(sb, "mflv_snapshots")) == 1
+    assert len(sb.uploads) == 1
+    assert len(_rows(sb, "mflv_snapshot_players")) == N
+    job = sb.get_refresh_job(JOB_2, table="mflv_jobs")
+    assert job["status"] == "completed"
+    assert job["progress"]["store"]["duplicates"] == 1
+    assert job["progress"]["store"]["stored"] == 0
+
+
+async def test_loading_snapshot_is_replaced_on_retry():
+    sb = _sb(JOB)
+    first = SAMPLE_ROWS[0]
+    films = list(PARSED.rows[0].films)
+    sb.tables["mflv_snapshots"] = [
+        {"id": 1, "content_hash": "older", "load_status": "complete"},
+        {"id": 2, "content_hash": SAMPLE_HASH, "load_status": "loading"},
+    ]
+    sb.tables["mflv_players"] = [
+        {"id": 10, "display_name": "old name", "league_name": None, "films": films,
+         "first_seen_snapshot_id": 1, "last_seen_snapshot_id": 1},
+        {"id": 11, "display_name": "orphan", "league_name": None, "films": ["x"],
+         "first_seen_snapshot_id": 2, "last_seen_snapshot_id": 2},
+    ]
+    sb.tables["mflv_player_aliases"] = [
+        {"player_id": 10, "display_name": "old name", "league_name": None, "first_seen_snapshot_id": 1},
+        {"player_id": 10, "display_name": first["displayName"], "league_name": first["leagueName"],
+         "first_seen_snapshot_id": 2},
+        {"player_id": 11, "display_name": "orphan", "league_name": None, "first_seen_snapshot_id": 2},
+    ]
+    sb.tables["mflv_snapshot_players"] = [
+        {"snapshot_id": 2, "player_id": 10, "display_name": first["displayName"], "score": 0},
+        {"snapshot_id": 2, "player_id": 11, "display_name": "orphan", "score": 0},
+    ]
+
+    await snapshot_job.run(sb, JOB, source="live", http=_live_client())
+
+    snaps = _rows(sb, "mflv_snapshots")
+    assert [s["id"] for s in snaps if s["content_hash"] == SAMPLE_HASH] == [3]
+    assert snaps[-1]["load_status"] == "complete"
+    referencing_2 = [
+        (table, r)
+        for table in ("mflv_players", "mflv_player_aliases", "mflv_snapshot_players")
+        for r in _rows(sb, table)
+        if 2 in (r.get("snapshot_id"), r.get("first_seen_snapshot_id"), r.get("last_seen_snapshot_id"))
+    ]
+    assert referencing_2 == []
+    assert 11 not in {p["id"] for p in _rows(sb, "mflv_players")}
+    kept = next(p for p in _rows(sb, "mflv_players") if p["id"] == 10)
+    assert kept["display_name"] == first["displayName"]
+    assert kept["first_seen_snapshot_id"] == 1
+    assert kept["last_seen_snapshot_id"] == 3
+    assert len(_rows(sb, "mflv_snapshot_players")) == N
+
+
+def test_rename_keeps_player_id_across_snapshots():
+    sb = _sb(JOB, JOB_2)
+    _, first_id = store_snapshot(sb, _fetched(SAMPLE_ROWS), str(JOB))
+    renamed = [{**SAMPLE_ROWS[0], "displayName": "brand new name"}, *SAMPLE_ROWS[1:]]
+
+    outcome, second_id = store_snapshot(sb, _fetched(renamed), str(JOB_2))
+
+    assert outcome == "stored"
+    old_id = next(
+        p["player_id"]
+        for p in _rows(sb, "mflv_snapshot_players")
+        if p["snapshot_id"] == first_id and p["display_name"] == SAMPLE_ROWS[0]["displayName"]
+    )
+    new_id = next(
+        p["player_id"]
+        for p in _rows(sb, "mflv_snapshot_players")
+        if p["snapshot_id"] == second_id and p["display_name"] == "brand new name"
+    )
+    assert new_id == old_id
+    assert len(_rows(sb, "mflv_players")) == N
+    player = next(p for p in _rows(sb, "mflv_players") if p["id"] == old_id)
+    assert player["display_name"] == "brand new name"
+    assert player["first_seen_snapshot_id"] == first_id
+    assert player["last_seen_snapshot_id"] == second_id
+    aliases = [a for a in _rows(sb, "mflv_player_aliases") if a["player_id"] == old_id]
+    assert [(a["display_name"], a["first_seen_snapshot_id"]) for a in aliases] == [
+        (SAMPLE_ROWS[0]["displayName"], first_id),
+        ("brand new name", second_id),
+    ]
+    assert len(_rows(sb, "mflv_player_aliases")) == N + 1
+
+
+def test_ambiguous_row_creates_new_player_and_records_error():
+    sb = _sb(JOB)
+    sb.tables["mflv_snapshots"] = [{"id": 1, "content_hash": "older", "load_status": "complete"}]
+    sb.tables["mflv_players"] = [
+        {"id": pid, "display_name": "twin", "league_name": None, "films": [film],
+         "first_seen_snapshot_id": 1, "last_seen_snapshot_id": 1}
+        for pid, film in ((1, "a"), (2, "b"))
+    ]
+
+    store_snapshot(sb, _fetched([{"displayName": "twin", "score": 1, "movies": "c"}]), str(JOB))
+
+    assert len(_rows(sb, "mflv_players")) == 3
+    errors = sb.get_refresh_job(JOB, table="mflv_jobs")["errors"]
+    assert [(e["phase"], e["item"]) for e in errors] == [("match", "twin")]
+
+
+async def test_http_error_fails_job_without_snapshot():
+    sb = _sb(JOB)
+
+    await snapshot_job.run(sb, JOB, source="live", http=_live_client(httpx.Response(503)))
+
+    assert sb.get_refresh_job(JOB, table="mflv_jobs")["status"] == "failed"
+    assert _rows(sb, "mflv_snapshots") == []
+    assert sb.uploads == []
+
+
+async def test_html_body_fails_job_without_snapshot():
+    sb = _sb(JOB)
+    html = httpx.Response(200, text="<html><body>Access denied</body></html>")
+
+    await snapshot_job.run(sb, JOB, source="live", http=_live_client(html))
+
+    job = sb.get_refresh_job(JOB, table="mflv_jobs")
+    assert job["status"] == "failed"
+    assert "not valid JSON" in job["errors"][-1]["error"]
+    assert _rows(sb, "mflv_snapshots") == []
+    assert sb.uploads == []
+
+
+async def test_wayback_stores_three_with_update_dates():
+    sb = _sb(JOB)
+    routes = {
+        c.url: httpx.Response(200, content=json.dumps(
+            [{**SAMPLE_ROWS[0], "score": i}, *SAMPLE_ROWS[1:]]
+        ).encode())
+        for i, c in enumerate(WAYBACK_CAPTURES)
+    }
+
+    await snapshot_job.run(sb, JOB, source="wayback", http=_client(routes))
+
+    snaps = _rows(sb, "mflv_snapshots")
+    assert [s["source"] for s in snaps] == ["wayback"] * 3
+    assert [s["source_url"] for s in snaps] == [c.url for c in WAYBACK_CAPTURES]
+    assert [s["vulture_updated_on"] for s in snaps] == [
+        c.vulture_updated_on.isoformat() for c in WAYBACK_CAPTURES
+    ]
+    assert snaps[0]["captured_at"] == "2026-10-23T08:34:12+00:00"
+    assert all(s["load_status"] == "complete" for s in snaps)
+    assert len(_rows(sb, "mflv_players")) == N
+    job = sb.get_refresh_job(JOB, table="mflv_jobs")
+    assert job["status"] == "completed"
+    assert job["progress"]["store"]["stored"] == 3
+
+
+def test_batches_and_pages_past_batch_size(monkeypatch):
+    monkeypatch.setattr(snapshot_job, "BATCH_SIZE", 3)
+    sb = _sb(JOB, JOB_2)
+    store_snapshot(sb, _fetched(SAMPLE_ROWS), str(JOB))
+    rescored = [{**r, "score": 7} for r in SAMPLE_ROWS]
+
+    _, second_id = store_snapshot(sb, _fetched(rescored), str(JOB_2))
+
+    assert len(_rows(sb, "mflv_players")) == N
+    assert all(p["last_seen_snapshot_id"] == second_id for p in _rows(sb, "mflv_players"))
+    assert len(_rows(sb, "mflv_player_aliases")) == N
+    second = [p for p in _rows(sb, "mflv_snapshot_players") if p["snapshot_id"] == second_id]
+    assert len(second) == N
+    assert {p["score"] for p in second} == {7}

@@ -36,6 +36,15 @@ cp -rf source dest          # NOT: cp -r source dest
 - `apt-get` - use `-y` flag
 - `brew` - use `HOMEBREW_NO_AUTO_UPDATE=1` env var
 
+## MFL Vulture snapshots
+
+`POST /mfl/vulture-snapshot` (bearer `WORKER_SHARED_SECRET`, body `{ "job_id": "<uuid>", "source": "live" | "wayback" }`, `source` defaults to `live`) returns `202 { job_id, status }` and runs `app/mfl/snapshot_job.run` in the background. bpdiscord inserts the `mflv_jobs` row first; the job reports through it with `JobState(..., table="mflv_jobs")`, phase `store`.
+
+- `live` fetches Vulture's leaderboard feed plus the hub page for its "Updated" date (hub failure only leaves `vulture_updated_on` null). `wayback` stores each capture in `WAYBACK_CAPTURES`, in order.
+- Each fetched body is keyed by the SHA-256 of its decoded JSON. A `complete` snapshot with that hash makes the fetch a `duplicate`; a `loading` one (an earlier run crashed) is deleted with its rows and loaded again.
+- Writes: raw gzip to the private `mflv-raw` bucket at `vulture/<hash>.json.gz`, then `mflv_snapshots` (`loading`), new `mflv_players`, `mflv_player_aliases`, `mflv_snapshot_players`, then `load_status='complete'`, and only then the matched players' `display_name` / `league_name` / `last_seen_snapshot_id`. No existing player ever points at a `loading` snapshot, so the retry delete stays safe.
+- Feed rows map to stable player ids through `app/mfl/player_matching.py`; an ambiguous row becomes a new player and a `match` error on the job.
+
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:ca08a54f -->
 ## Beads Issue Tracker
 
