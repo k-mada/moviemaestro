@@ -70,6 +70,36 @@ def test_duplicate_players_make_row_ambiguous():
     assert result.ambiguous == [0]
 
 
+def test_empty_film_set_never_matches_by_films():
+    result = match_players([row("Annie", [])], [player(1, "Ann", [])])
+    assert result.assignments == [None]
+    assert result.ambiguous == []
+
+
+def test_two_rows_cannot_claim_one_name_pass_refusal():
+    rows = [row("Ann", ["x"]), row("Ann", ["y"])]
+    result = match_players(rows, [player(1, "Ann", ["a"])])
+    assert result.assignments == [None, None]
+    assert result.ambiguous == [0, 1]
+
+
+def test_shared_film_set_without_known_player_is_not_ambiguous():
+    rows = [row("X", ["a"]), row("Y", ["a"])]
+    result = match_players(rows, [player(1, "Ann", ["z"])])
+    assert result.assignments == [None, None]
+    assert result.ambiguous == []
+
+
+def test_31k_rows_matched_by_films_are_fast():
+    n = 31_000
+    rows = [row(f"new{i}", [f"f{i}"]) for i in range(n)]
+    known = [player(i, f"old{i}", [f"f{i}"]) for i in range(n)]
+    start = time.perf_counter()
+    result = match_players(rows, known)
+    assert time.perf_counter() - start < 2
+    assert result.assignments == list(range(n))
+
+
 def test_31k_rows_are_fast():
     n = 31_000
     rows = [row(f"n{i}", [f"f{i}", f"g{i % 50}"]) for i in range(n)]

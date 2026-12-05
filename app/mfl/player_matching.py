@@ -26,25 +26,30 @@ def match_players(rows: Sequence[FeedRow], known: Sequence[KnownPlayer]) -> Matc
     """Match one-to-one in three passes: (name, films), name, films.
 
     Each pass only matches keys held by exactly one unassigned row and one unassigned
-    player. A row left new is ambiguous if a name or film-set pass saw its key shared.
+    player. Empty film sets never match by films. A row left new is ambiguous if a
+    name or film-set pass saw its key shared.
     """
     assignments: list[int | None] = [None] * len(rows)
     free_rows = list(range(len(rows)))
     free_players = list(known)
     ambiguous: set[int] = set()
 
-    passes: list[tuple[Callable[[FeedRow], Hashable], Callable[[KnownPlayer], Hashable], bool]] = [
+    passes: list[tuple[Callable[[FeedRow], Hashable | None], Callable[[KnownPlayer], Hashable | None], bool]] = [
         (lambda r: (r.display_name, r.films), lambda p: (p.display_name, p.films), False),
         (lambda r: r.display_name, lambda p: p.display_name, True),
-        (lambda r: r.films, lambda p: p.films, True),
+        (lambda r: r.films or None, lambda p: p.films or None, True),
     ]
     for row_key, player_key, track in passes:
         rows_by_key: dict[Hashable, list[int]] = defaultdict(list)
         for i in free_rows:
-            rows_by_key[row_key(rows[i])].append(i)
+            key = row_key(rows[i])
+            if key is not None:
+                rows_by_key[key].append(i)
         players_by_key: dict[Hashable, list[KnownPlayer]] = defaultdict(list)
         for p in free_players:
-            players_by_key[player_key(p)].append(p)
+            key = player_key(p)
+            if key is not None:
+                players_by_key[key].append(p)
 
         taken: set[int] = set()
         for key, key_rows in rows_by_key.items():
