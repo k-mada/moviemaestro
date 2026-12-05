@@ -27,7 +27,7 @@ from app.mfl.vulture_feed import (
     parse_feed,
     parse_hub_updated_on,
 )
-from app.pipeline.job_state import JobState
+from app.pipeline.job_state import JobCancelled, JobState
 
 log = logging.getLogger("moviemaestro.mfl.snapshot_job")
 
@@ -59,6 +59,18 @@ class FeedFetchError(Exception):
 def _batches(items: Sequence[T]) -> Iterator[Sequence[T]]:
     for start in range(0, len(items), BATCH_SIZE):
         yield items[start : start + BATCH_SIZE]
+
+
+def _raise_if_cancelled(state: JobState) -> None:
+    if state.is_cancelled():
+        raise JobCancelled()
+
+
+def _checkpoint(state: JobState) -> None:
+    """Batch boundary: stop if an admin cancelled, else heartbeat the job row so
+    bpdiscord does not read a long store as a stalled worker."""
+    _raise_if_cancelled(state)
+    state.update_progress("store")
 
 
 def _find_snapshot(supabase: Client, content_hash: str) -> dict[str, Any] | None:
@@ -128,10 +140,11 @@ def _matched_updates(
 
 
 def _insert_new_players(
-    supabase: Client, parsed: ParsedFeed, new_rows: list[int], snapshot_id: int
+    supabase: Client, parsed: ParsedFeed, new_rows: list[int], snapshot_id: int, state: JobState
 ) -> dict[int, int]:
     ids: dict[int, int] = {}
     for chunk in _batches(new_rows):
+        _checkpoint(state)
         payload = [
             {
                 "display_name": parsed.rows[i].display_name,
@@ -152,6 +165,7 @@ def _insert_new_players(
 def _store(
     supabase: Client, fetched: FetchedFeed, parsed: ParsedFeed, job_id: str, state: JobState
 ) -> tuple[StoreOutcome, int | None]:
+    _checkpoint(state)
     existing = _find_snapshot(supabase, parsed.content_hash)
     if existing is not None and existing["load_status"] == "complete":
         return "duplicate", None
@@ -207,7 +221,7 @@ def _store(
         )
 
     new_rows = [i for i, pid in enumerate(result.assignments) if pid is None]
-    new_ids = _insert_new_players(supabase, parsed, new_rows, snapshot_id)
+    new_ids = _insert_new_players(supabase, parsed, new_rows, snapshot_id, state)
     player_ids = [pid if pid is not None else new_ids[i] for i, pid in enumerate(result.assignments)]
 
     aliases = [
@@ -220,6 +234,7 @@ def _store(
         for pid, row in zip(player_ids, parsed.rows)
     ]
     for chunk in _batches(aliases):
+        _checkpoint(state)
         supabase.table("mflv_player_aliases").upsert(
             list(chunk), on_conflict="player_id,display_name,league_name", ignore_duplicates=True
         ).execute()
@@ -238,8 +253,10 @@ def _store(
         for pid, row in zip(player_ids, parsed.rows)
     ]
     for chunk in _batches(snapshot_players):
+        _checkpoint(state)
         supabase.table("mflv_snapshot_players").insert(list(chunk)).execute()
 
+    _checkpoint(state)
     supabase.table("mflv_snapshots").update({"load_status": "complete"}).eq("id", snapshot_id).execute()
 
     snapshot_times = {
@@ -251,6 +268,7 @@ def _store(
     )
     # Upsert on id carries every NOT NULL column so the INSERT half passes; it never inserts.
     for chunk in _batches(matched):
+        _checkpoint(state)
         supabase.table("mflv_players").upsert(list(chunk), on_conflict="id").execute()
 
     return "stored", snapshot_id
@@ -261,7 +279,8 @@ def store_snapshot(
 ) -> tuple[StoreOutcome, int | None]:
     """Store one fetched feed. Returns ("duplicate", None) when a complete snapshot
     already holds this content. Deletes every half-loaded snapshot first, which is safe
-    because at most one snapshot job runs at a time. Raises FeedFormatError."""
+    because at most one snapshot job runs at a time. Raises FeedFormatError, and
+    JobCancelled when the job row is cancelled at a batch boundary."""
     state = JobState(supabase, job_id, table=JOBS_TABLE)
     return _store(supabase, fetched, parse_feed(fetched.raw), job_id, state)
 
@@ -323,9 +342,11 @@ async def run(
     log.info("vulture snapshot job %s starting (source=%s)", job_id, source)
     try:
         state.set_phase("store", **counts)
+        _raise_if_cancelled(state)
         async with _client(http) as client:
             async for fetched in _fetch_feeds(client, source):
-                parsed = parse_feed(fetched.raw)
+                _raise_if_cancelled(state)
+                parsed = await asyncio.to_thread(parse_feed, fetched.raw)
                 outcome, snapshot_id = await asyncio.to_thread(
                     _store, supabase, fetched, parsed, str(job_id), state
                 )
@@ -339,6 +360,8 @@ async def run(
                     state.append_log(f"{fetched.source_url}: stored snapshot {snapshot_id}")
                 state.update_progress("store", **counts)
         state.complete()
+    except JobCancelled:
+        state.mark_cancelled()
     except FeedFetchError as exc:
         state.fail(str(exc))
     except FeedFormatError as exc:

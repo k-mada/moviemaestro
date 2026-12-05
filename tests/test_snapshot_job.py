@@ -14,6 +14,7 @@ import httpx
 from app.mfl import snapshot_job
 from app.mfl.snapshot_job import FetchedFeed, store_snapshot
 from app.mfl.vulture_feed import FEED_URL, HUB_URL, WAYBACK_CAPTURES, parse_feed
+from app.pipeline import job_state
 from tests.fakes import FakeSupabase
 
 SAMPLE = (Path(__file__).parent / "fixtures" / "vulture_feed_sample.json").read_bytes()
@@ -378,3 +379,71 @@ def test_older_capture_loaded_later_keeps_current_name():
     assert all(p["first_seen_snapshot_id"] == oct_id for p in _rows(sb, "mflv_players"))
     assert all(p["last_seen_snapshot_id"] == dec_id for p in _rows(sb, "mflv_players"))
     _assert_no_dangling(sb)
+
+
+class _CancelAfterFirstPlayersBatch:
+    def __init__(self, sb: FakeSupabase, job_id: UUID) -> None:
+        self.sb, self.storage, self.job_id = sb, sb.storage, job_id
+
+    def table(self, name: str):
+        table = self.sb.table(name)
+        if name == "mflv_players":
+            insert = table.insert
+
+            def insert_then_cancel(payload):
+                self.sb.set_refresh_job_status(self.job_id, "cancelled", table="mflv_jobs")
+                return insert(payload)
+
+            table.insert = insert_then_cancel
+        return table
+
+
+async def test_cancel_before_run_writes_nothing():
+    sb = _sb(JOB)
+    sb.set_refresh_job_status(JOB, "cancelled", table="mflv_jobs")
+
+    await snapshot_job.run(sb, JOB, source="live", http=_live_client())
+
+    job = sb.get_refresh_job(JOB, table="mflv_jobs")
+    assert job["status"] == "cancelled"
+    assert job["finished_at"] is not None
+    assert _rows(sb, "mflv_snapshots") == []
+    assert _rows(sb, "mflv_players") == []
+    assert sb.uploads == []
+
+
+async def test_cancel_mid_store_stops_writing(monkeypatch):
+    monkeypatch.setattr(snapshot_job, "BATCH_SIZE", 2)
+    sb = _sb(JOB)
+
+    await snapshot_job.run(
+        _CancelAfterFirstPlayersBatch(sb, JOB), JOB, source="live", http=_live_client()
+    )
+
+    assert len(_rows(sb, "mflv_players")) == 2
+    assert _rows(sb, "mflv_player_aliases") == []
+    assert _rows(sb, "mflv_snapshot_players") == []
+    [snap] = _rows(sb, "mflv_snapshots")
+    assert snap["load_status"] == "loading"
+    job = sb.get_refresh_job(JOB, table="mflv_jobs")
+    assert job["status"] == "cancelled"
+    assert job["finished_at"] is not None
+    assert "cancelled" in job["log_tail"]
+
+
+async def test_store_heartbeats_the_job_row_between_batches(monkeypatch):
+    monkeypatch.setattr(snapshot_job, "BATCH_SIZE", 2)
+    monkeypatch.setattr(job_state, "PROGRESS_FLUSH_EVERY_ITEMS", 1)
+    sb = _sb(JOB)
+
+    await snapshot_job.run(sb, JOB, source="live", http=_live_client())
+
+    batch_inserts = [
+        i for i, w in enumerate(sb.writes)
+        if w["table"] == "mflv_snapshot_players" and w["op"] == "insert"
+    ]
+    assert len(batch_inserts) == -(-N // 2) > 1
+    for i in batch_inserts:
+        before = sb.writes[i - 1]
+        assert before["table"] == "mflv_jobs" and "updated_at" in before["payload"]
+    assert sb.get_refresh_job(JOB, table="mflv_jobs")["status"] == "completed"
