@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import zlib
 from datetime import date
 from pathlib import Path
 
@@ -123,3 +124,85 @@ def test_malformed_rows_are_skipped_and_good_rows_survive():
     assert [r.display_name for r in parsed.rows] == ["odd movies", "good"]
     assert parsed.rows[0].films == ()
     assert parsed.skipped == 2
+
+
+def _score_feed(score: object) -> bytes:
+    return _feed({"displayName": "bad", "score": score}, {"displayName": "ok", "score": 5})
+
+
+@pytest.mark.parametrize("bad", ["missing", None, 12.9, True, "12"])
+def test_non_integer_score_skips_row(bad):
+    item = {"displayName": "bad"} if bad == "missing" else {"displayName": "bad", "score": bad}
+    parsed = parse_feed(_feed(item, {"displayName": "ok", "score": 5}))
+    assert [r.display_name for r in parsed.rows] == ["ok"]
+    assert parsed.skipped == 1
+
+
+def test_integral_float_score_is_accepted():
+    parsed = parse_feed(_score_feed(12.0).replace(b'"bad"', b'"x"'))
+    assert parsed.rows[0].score == 12
+    assert isinstance(parsed.rows[0].score, int)
+
+
+@pytest.mark.parametrize("token", [b"Infinity", b"-Infinity", b"NaN"])
+def test_non_finite_score_skips_row_and_keeps_others(token):
+    raw = b'[{"displayName": "bad", "score": ' + token + b'}, {"displayName": "ok", "score": 5}]'
+    parsed = parse_feed(raw)
+    assert [r.display_name for r in parsed.rows] == ["ok"]
+    assert parsed.skipped == 1
+
+
+@pytest.mark.parametrize("bad", [1.5, "3", True, float("inf")])
+def test_bad_ranking_skips_row(bad):
+    raw = json.dumps([{"displayName": "bad", "score": 1, "ranking": bad}, {"displayName": "ok", "score": 1}]).encode()
+    parsed = parse_feed(raw)
+    assert [r.display_name for r in parsed.rows] == ["ok"]
+    assert parsed.skipped == 1
+
+
+def test_ranking_null_and_integral_float():
+    parsed = parse_feed(
+        _feed(
+            {"displayName": "a", "score": 1, "ranking": None},
+            {"displayName": "b", "score": 1, "ranking": 4.0},
+            {"displayName": "c", "score": 1, "ranking": 7},
+        )
+    )
+    assert [r.ranking for r in parsed.rows] == [None, 4, 7]
+
+
+def test_flags_require_literal_true():
+    parsed = parse_feed(
+        _feed(
+            {"displayName": "a", "score": 1, "isVultureStaff": "false", "isPodcaster": "false"},
+            {"displayName": "b", "score": 1, "isVultureStaff": 1, "isPodcaster": True},
+            {"displayName": "c", "score": 1, "isVultureStaff": True},
+        )
+    )
+    assert [(r.is_vulture_staff, r.is_podcaster) for r in parsed.rows] == [
+        (False, False),
+        (False, True),
+        (True, False),
+    ]
+
+
+def test_duplicate_titles_in_one_roster_collapse():
+    parsed = parse_feed(_feed({"displayName": "a", "score": 1, "movies": "A, B, A"}))
+    assert parsed.rows[0].films == ("A", "B")
+
+
+def test_rows_are_a_tuple_and_decoded_is_not_in_repr():
+    parsed = parse_feed(SAMPLE)
+    assert isinstance(parsed.rows, tuple)
+    assert "decoded" not in repr(parsed)
+
+
+def test_deflate_corruption_raises_feed_format_error():
+    packed = bytearray(gzip.compress(SAMPLE))
+    mid = len(packed) // 2
+    for i in range(mid, mid + 16):
+        packed[i] ^= 0xFF
+    with pytest.raises(zlib.error):
+        gzip.decompress(bytes(packed))
+    with pytest.raises(FeedFormatError):
+        parse_feed(bytes(packed))
