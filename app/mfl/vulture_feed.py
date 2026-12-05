@@ -8,12 +8,11 @@ import hashlib
 import json
 import re
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 
 FEED_URL = "https://www.vulture.com/static/leaderboard/production/cmuec30my000h3b7egrtm2p6h.json"
 HUB_URL = "https://www.vulture.com/movies-league"
-WAYBACK_URL_TEMPLATE = "https://web.archive.org/web/{timestamp}id_/{feed_url}"
 
 _GZIP_MAGIC = b"\x1f\x8b"
 _HUB_UPDATED = re.compile(r"Leaderboard.*?Updated\s+([A-Z][a-z]+ \d{1,2}, \d{4})", re.S)
@@ -21,23 +20,6 @@ _HUB_UPDATED = re.compile(r"Leaderboard.*?Updated\s+([A-Z][a-z]+ \d{1,2}, \d{4})
 
 class FeedFormatError(ValueError):
     pass
-
-
-@dataclass(frozen=True)
-class WaybackCapture:
-    timestamp: str
-    vulture_updated_on: date
-
-    @property
-    def url(self) -> str:
-        return WAYBACK_URL_TEMPLATE.format(timestamp=self.timestamp, feed_url=FEED_URL)
-
-
-WAYBACK_CAPTURES: tuple[WaybackCapture, ...] = (
-    WaybackCapture("20261023083412", date(2026, 10, 20)),
-    WaybackCapture("20261118122924", date(2026, 11, 17)),
-    WaybackCapture("20261125164555", date(2026, 11, 24)),
-)
 
 
 @dataclass(frozen=True)
@@ -53,17 +35,27 @@ class FeedRow:
 
 @dataclass(frozen=True)
 class ParsedFeed:
-    rows: list[FeedRow]
+    rows: tuple[FeedRow, ...]
     skipped: int
     content_hash: str
-    decoded: bytes
+    decoded: bytes = field(repr=False)
 
 
 def _split_films(movies: object) -> tuple[str, ...]:
     if not isinstance(movies, str):
         return ()
     titles = (t.strip() for t in next(csv.reader([movies], skipinitialspace=True), []))
-    return tuple(sorted(t for t in titles if t))
+    return tuple(sorted({t for t in titles if t}))
+
+
+def _as_int(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return None
 
 
 def _parse_row(item: object) -> FeedRow | None:
@@ -73,15 +65,21 @@ def _parse_row(item: object) -> FeedRow | None:
     if not isinstance(name, str) or not name.strip():
         return None
     league = item.get("leagueName")
-    ranking = item.get("ranking")
+    score = _as_int(item.get("score"))
+    if score is None:
+        return None
+    raw_ranking = item.get("ranking")
+    ranking = _as_int(raw_ranking)
+    if raw_ranking is not None and ranking is None:
+        return None
     return FeedRow(
         display_name=name,
         league_name=(league.strip() or None) if isinstance(league, str) else None,
-        score=int(item.get("score") or 0),
-        ranking=int(ranking) if ranking is not None else None,
+        score=score,
+        ranking=ranking,
         films=_split_films(item.get("movies")),
-        is_vulture_staff=bool(item.get("isVultureStaff")),
-        is_podcaster=bool(item.get("isPodcaster")),
+        is_vulture_staff=item.get("isVultureStaff") is True,
+        is_podcaster=item.get("isPodcaster") is True,
     )
 
 
@@ -104,7 +102,7 @@ def parse_feed(raw: bytes) -> ParsedFeed:
             skipped += 1
         else:
             rows.append(row)
-    return ParsedFeed(rows, skipped, hashlib.sha256(decoded).hexdigest(), decoded)
+    return ParsedFeed(tuple(rows), skipped, hashlib.sha256(decoded).hexdigest(), decoded)
 
 
 def parse_hub_updated_on(html: str) -> date | None:
