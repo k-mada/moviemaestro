@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import json
 import re
+import zlib
 from dataclasses import dataclass
 from datetime import date, datetime
 
@@ -88,7 +89,7 @@ def parse_feed(raw: bytes) -> ParsedFeed:
     try:
         decoded = gzip.decompress(raw) if raw.startswith(_GZIP_MAGIC) else raw
         data = json.loads(decoded)
-    except (OSError, EOFError, ValueError) as exc:
+    except (OSError, EOFError, ValueError, zlib.error) as exc:
         raise FeedFormatError(f"feed is not valid JSON: {exc}") from exc
     if not isinstance(data, list):
         raise FeedFormatError("feed top level is not a list")
@@ -97,7 +98,7 @@ def parse_feed(raw: bytes) -> ParsedFeed:
     for item in data:
         try:
             row = _parse_row(item)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, csv.Error):
             row = None
         if row is None:
             skipped += 1

@@ -88,3 +88,38 @@ def test_hub_updated_on():
     assert parse_hub_updated_on("Leaderboard\nUpdated December 3, 2026") == date(2026, 12, 3)
     assert parse_hub_updated_on("Updated December 3, 2026 but no heading") is None
     assert parse_hub_updated_on("Leaderboard with no date") is None
+
+
+def test_corrupt_gzip_raises_feed_format_error():
+    with pytest.raises(FeedFormatError):
+        parse_feed(b"\x1f\x8b" + b"garbage not a gzip stream")
+
+
+def test_truncated_gzip_raises_feed_format_error():
+    with pytest.raises(FeedFormatError):
+        parse_feed(gzip.compress(SAMPLE)[:-20])
+
+
+def test_oversized_movies_field_skips_only_that_row():
+    parsed = parse_feed(
+        _feed(
+            {"displayName": "big", "score": 1, "movies": "a" * 200_000},
+            {"displayName": "ok", "score": 2, "movies": "X, Y"},
+        )
+    )
+    assert [r.display_name for r in parsed.rows] == ["ok"]
+    assert parsed.skipped == 1
+
+
+def test_malformed_rows_are_skipped_and_good_rows_survive():
+    parsed = parse_feed(
+        _feed(
+            {"displayName": "bad score", "score": "abc"},
+            "not a dict",
+            {"displayName": "odd movies", "score": 1, "movies": 42},
+            {"displayName": "good", "score": 5, "movies": "A, B"},
+        )
+    )
+    assert [r.display_name for r in parsed.rows] == ["odd movies", "good"]
+    assert parsed.rows[0].films == ()
+    assert parsed.skipped == 2
