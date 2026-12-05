@@ -1,0 +1,90 @@
+"""Unit tests for the Vulture leaderboard feed parser (app/mfl/vulture_feed.py)."""
+
+from __future__ import annotations
+
+import gzip
+import json
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+from app.mfl.vulture_feed import FeedFormatError, parse_feed, parse_hub_updated_on
+
+SAMPLE = (Path(__file__).parent / "fixtures" / "vulture_feed_sample.json").read_bytes()
+
+
+def _feed(*rows: dict) -> bytes:
+    return json.dumps(list(rows)).encode()
+
+
+def test_quoted_title_with_commas_is_one_film():
+    raw = _feed(
+        {
+            "displayName": "a",
+            "score": 1,
+            "movies": 'Josephine, "Your Mother, Your Mother, Your Mother", Verity',
+        }
+    )
+    films = parse_feed(raw).rows[0].films
+    assert len(films) == 3
+    assert "Your Mother, Your Mother, Your Mother" in films
+
+
+def test_row_without_movies_has_no_films():
+    parsed = parse_feed(_feed({"displayName": "a", "score": 0}))
+    assert parsed.rows[0].films == ()
+    assert parsed.rows[0].ranking is None
+
+
+def test_row_without_display_name_is_skipped_and_counted():
+    parsed = parse_feed(_feed({"score": 0}, {"displayName": "a", "score": 3}))
+    assert [r.display_name for r in parsed.rows] == ["a"]
+    assert parsed.skipped == 1
+
+
+def test_league_name_is_stripped_and_empty_becomes_none():
+    parsed = parse_feed(
+        _feed(
+            {"displayName": "a", "score": 1, "leagueName": "  bigpicdiscord "},
+            {"displayName": "b", "score": 1, "leagueName": "   "},
+            {"displayName": "c", "score": 1},
+        )
+    )
+    assert [r.league_name for r in parsed.rows] == ["bigpicdiscord", None, None]
+
+
+def test_films_are_sorted_stripped_with_empties_dropped():
+    parsed = parse_feed(_feed({"displayName": "a", "score": 1, "movies": " Zed , Alpha,, "}))
+    assert parsed.rows[0].films == ("Alpha", "Zed")
+
+
+def test_gzip_and_plain_bytes_parse_identically_and_share_hash():
+    plain = parse_feed(SAMPLE)
+    zipped = parse_feed(gzip.compress(SAMPLE))
+    assert plain.rows == zipped.rows
+    assert plain.content_hash == zipped.content_hash
+    assert zipped.decoded == SAMPLE
+
+
+def test_sample_fixture_shape():
+    parsed = parse_feed(SAMPLE)
+    assert parsed.skipped == 1
+    assert any(r.league_name == "bigpicdiscord" for r in parsed.rows)
+    assert all(isinstance(r.score, int) for r in parsed.rows)
+
+
+def test_non_json_raises_feed_format_error():
+    with pytest.raises(FeedFormatError):
+        parse_feed(b"<html>blocked</html>")
+
+
+def test_top_level_not_a_list_raises():
+    with pytest.raises(FeedFormatError):
+        parse_feed(b'{"rows": []}')
+
+
+def test_hub_updated_on():
+    assert parse_hub_updated_on("Leaderboard\nUpdated December 3, 2026") == date(2026, 12, 3)
+    assert parse_hub_updated_on("Updated December 3, 2026 but no heading") is None
+    assert parse_hub_updated_on("Leaderboard with no date") is None
