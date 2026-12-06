@@ -16,6 +16,7 @@ from uuid import UUID
 import httpx
 from supabase import Client
 
+from app.mfl.film_solve import SolveRejected, solve_film_points
 from app.mfl.player_matching import KnownPlayer, match_players
 from app.mfl.vulture_feed import (
     FEED_URL,
@@ -285,6 +286,42 @@ def _store(
     return "stored", snapshot_id
 
 
+def _ensure_solved(
+    supabase: Client, snapshot_id: int, rows: Sequence[FeedRow], state: JobState
+) -> bool:
+    """Write per-film points for a snapshot not yet solved or rejected. A rejected solve
+    is recorded on the snapshot and the job, and does not fail the job."""
+    snap = (
+        supabase.table("mflv_snapshots")
+        .select("solved_at,solve_error")
+        .eq("id", snapshot_id)
+        .limit(1)
+        .execute()
+        .data[0]
+    )
+    if snap.get("solved_at") or snap.get("solve_error"):
+        return False
+    try:
+        points = solve_film_points(rows)
+    except SolveRejected as exc:
+        supabase.table("mflv_snapshots").update({"solve_error": str(exc)}).eq("id", snapshot_id).execute()
+        state.add_error("solve", f"snapshot {snapshot_id}", exc)
+        return False
+    payload = [
+        {"snapshot_id": snapshot_id, "vulture_title": title, "points": value}
+        for title, value in points.items()
+    ]
+    for chunk in _batches(payload):
+        _checkpoint(state)
+        supabase.table("mflv_snapshot_film_points").upsert(
+            list(chunk), on_conflict="snapshot_id,vulture_title"
+        ).execute()
+    supabase.table("mflv_snapshots").update(
+        {"solved_at": datetime.now(timezone.utc).isoformat()}
+    ).eq("id", snapshot_id).execute()
+    return True
+
+
 def store_snapshot(
     supabase: Client, fetched: FetchedFeed, job_id: str
 ) -> tuple[StoreOutcome, int]:
@@ -342,7 +379,7 @@ async def run(
     """Fetch the live feed and store it as a snapshot. Spawned as a background task;
     all outcomes land in the mflv_jobs row."""
     state = JobState(supabase, job_id, table=JOBS_TABLE)
-    counts = {"stored": 0, "duplicates": 0, "players": 0, "skipped": 0}
+    counts = {"stored": 0, "duplicates": 0, "players": 0, "skipped": 0, "solved": 0}
     log.info("vulture snapshot job %s starting", job_id)
     try:
         state.set_phase("store", **counts)
@@ -362,6 +399,9 @@ async def run(
                 counts["players"] += len(parsed.rows)
                 counts["skipped"] += parsed.skipped
                 state.append_log(f"{fetched.source_url}: stored snapshot {snapshot_id}")
+            if await asyncio.to_thread(_ensure_solved, supabase, snapshot_id, parsed.rows, state):
+                counts["solved"] += 1
+                state.append_log(f"solved film points for snapshot {snapshot_id}")
             state.update_progress("store", **counts)
         state.complete()
     except JobCancelled:
