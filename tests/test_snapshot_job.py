@@ -5,7 +5,8 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import date, datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
@@ -165,6 +166,35 @@ async def test_second_identical_fetch_is_duplicate():
     assert job["progress"]["store"]["duplicates"] == 1
     assert job["progress"]["store"]["stored"] == 0
     _assert_no_dangling(sb)
+
+
+def test_duplicate_bumps_last_seen_at():
+    sb = _sb(JOB)
+    rows = SAMPLE_ROWS[:3]
+    _, snapshot_id = store_snapshot(sb, _fetched(rows, DEC_1), str(JOB))
+
+    outcome, dup_id = store_snapshot(sb, _fetched(rows, DEC_2), str(JOB))
+
+    [snap] = _rows(sb, "mflv_snapshots")
+    assert (outcome, dup_id) == ("duplicate", snapshot_id)
+    assert snap["last_seen_at"] == DEC_2.isoformat()
+    assert snap["captured_at"] == DEC_1.isoformat()
+
+
+def test_duplicate_moves_vulture_updated_on_forward():
+    sb = _sb(JOB)
+    rows = SAMPLE_ROWS[:3]
+    first = replace(_fetched(rows, DEC_1), vulture_updated_on=date(2026, 12, 3))
+    store_snapshot(sb, first, str(JOB))
+
+    for fetched_on, expected in [
+        (date(2026, 12, 4), "2026-12-04"),
+        (None, "2026-12-04"),
+        (date(2026, 12, 2), "2026-12-04"),
+    ]:
+        store_snapshot(sb, replace(first, captured_at=DEC_2, vulture_updated_on=fetched_on), str(JOB))
+        [snap] = _rows(sb, "mflv_snapshots")
+        assert snap["vulture_updated_on"] == expected, fetched_on
 
 
 async def test_loading_snapshot_is_replaced_on_retry():

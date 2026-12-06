@@ -75,7 +75,7 @@ def _checkpoint(state: JobState) -> None:
 def _find_snapshot(supabase: Client, content_hash: str) -> dict[str, Any] | None:
     resp = (
         supabase.table("mflv_snapshots")
-        .select("id,load_status")
+        .select("id,load_status,vulture_updated_on")
         .eq("content_hash", content_hash)
         .limit(1)
         .execute()
@@ -161,13 +161,24 @@ def _insert_new_players(
     return ids
 
 
+def _refresh_duplicate(supabase: Client, existing: dict[str, Any], fetched: FetchedFeed) -> None:
+    """The hub page can update after the feed, so the hub date only moves forward."""
+    update: dict[str, Any] = {"last_seen_at": fetched.captured_at.isoformat()}
+    stored_on = existing["vulture_updated_on"]
+    fetched_on = fetched.vulture_updated_on
+    if fetched_on and (stored_on is None or fetched_on > date.fromisoformat(stored_on)):
+        update["vulture_updated_on"] = fetched_on.isoformat()
+    supabase.table("mflv_snapshots").update(update).eq("id", existing["id"]).execute()
+
+
 def _store(
     supabase: Client, fetched: FetchedFeed, parsed: ParsedFeed, job_id: str, state: JobState
-) -> tuple[StoreOutcome, int | None]:
+) -> tuple[StoreOutcome, int]:
     _checkpoint(state)
     existing = _find_snapshot(supabase, parsed.content_hash)
     if existing is not None and existing["load_status"] == "complete":
-        return "duplicate", None
+        _refresh_duplicate(supabase, existing, fetched)
+        return "duplicate", existing["id"]
     _delete_loading_snapshots(supabase)
 
     raw_path = f"vulture/{parsed.content_hash}.json.gz"
@@ -183,6 +194,7 @@ def _store(
                 "source": fetched.source,
                 "source_url": fetched.source_url,
                 "captured_at": fetched.captured_at.isoformat(),
+                "last_seen_at": fetched.captured_at.isoformat(),
                 "vulture_updated_on": fetched.vulture_updated_on.isoformat()
                 if fetched.vulture_updated_on
                 else None,
@@ -275,9 +287,9 @@ def _store(
 
 def store_snapshot(
     supabase: Client, fetched: FetchedFeed, job_id: str
-) -> tuple[StoreOutcome, int | None]:
-    """Store one fetched feed. Returns ("duplicate", None) when a complete snapshot
-    already holds this content. Deletes every half-loaded snapshot first, which is safe
+) -> tuple[StoreOutcome, int]:
+    """Store one fetched feed and return its snapshot id. A complete snapshot that
+    already holds this content is "duplicate": its last_seen_at moves to this fetch. Deletes every half-loaded snapshot first, which is safe
     because at most one snapshot job runs at a time. Raises FeedFormatError, and
     JobCancelled when the job row is cancelled at a batch boundary."""
     state = JobState(supabase, job_id, table=JOBS_TABLE)
