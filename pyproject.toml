@@ -10,6 +10,7 @@ dependencies = [
     "pydantic-settings>=2.4",
     "letterboxdpy @ git+https://github.com/nmcassa/letterboxdpy.git@v6.5.13",
     "httpx>=0.27",
+    "numpy>=2",
 ]
 
 [dependency-groups]

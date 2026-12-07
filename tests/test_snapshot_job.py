@@ -5,7 +5,8 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import date, datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
@@ -13,6 +14,7 @@ import httpx
 
 from app.mfl import snapshot_job
 from app.mfl.snapshot_job import FetchedFeed, store_snapshot
+from app.mfl.film_solve import SolveRejected
 from app.mfl.vulture_feed import FEED_URL, HUB_URL, parse_feed
 from app.pipeline import job_state
 from tests.fakes import FakeSupabase
@@ -22,6 +24,7 @@ SAMPLE_HASH = hashlib.sha256(SAMPLE).hexdigest()
 SAMPLE_ROWS = json.loads(SAMPLE)
 PARSED = parse_feed(SAMPLE)
 N = len(PARSED.rows)
+SAMPLE_TITLES = {t for r in PARSED.rows for t in r.films}
 HUB_HTML = "<h2>Leaderboard</h2><p>Updated December 1, 2026</p>"
 JOB = UUID("11111111-2222-3333-4444-555555555555")
 JOB_2 = UUID("66666666-7777-8888-9999-000000000000")
@@ -136,6 +139,7 @@ async def test_stores_snapshot_players_and_raw():
         "duplicates": 0,
         "players": N,
         "skipped": PARSED.skipped,
+        "solved": 1,
     }
     _assert_no_dangling(sb)
 
@@ -165,6 +169,35 @@ async def test_second_identical_fetch_is_duplicate():
     assert job["progress"]["store"]["duplicates"] == 1
     assert job["progress"]["store"]["stored"] == 0
     _assert_no_dangling(sb)
+
+
+def test_duplicate_bumps_last_seen_at():
+    sb = _sb(JOB)
+    rows = SAMPLE_ROWS[:3]
+    _, snapshot_id = store_snapshot(sb, _fetched(rows, DEC_1), str(JOB))
+
+    outcome, dup_id = store_snapshot(sb, _fetched(rows, DEC_2), str(JOB))
+
+    [snap] = _rows(sb, "mflv_snapshots")
+    assert (outcome, dup_id) == ("duplicate", snapshot_id)
+    assert snap["last_seen_at"] == DEC_2.isoformat()
+    assert snap["captured_at"] == DEC_1.isoformat()
+
+
+def test_duplicate_moves_vulture_updated_on_forward():
+    sb = _sb(JOB)
+    rows = SAMPLE_ROWS[:3]
+    first = replace(_fetched(rows, DEC_1), vulture_updated_on=date(2026, 12, 3))
+    store_snapshot(sb, first, str(JOB))
+
+    for fetched_on, expected in [
+        (date(2026, 12, 4), "2026-12-04"),
+        (None, "2026-12-04"),
+        (date(2026, 12, 2), "2026-12-04"),
+    ]:
+        store_snapshot(sb, replace(first, captured_at=DEC_2, vulture_updated_on=fetched_on), str(JOB))
+        [snap] = _rows(sb, "mflv_snapshots")
+        assert snap["vulture_updated_on"] == expected, fetched_on
 
 
 async def test_loading_snapshot_is_replaced_on_retry():
@@ -421,3 +454,63 @@ async def test_store_heartbeats_the_job_row_between_batches(monkeypatch):
         before = sb.writes[i - 1]
         assert before["table"] == "mflv_jobs" and "updated_at" in before["payload"]
     assert sb.get_refresh_job(JOB, table="mflv_jobs")["status"] == "completed"
+
+
+async def test_stored_snapshot_is_solved():
+    sb = _sb(JOB)
+
+    await snapshot_job.run(sb, JOB, http=_live_client())
+
+    [snap] = _rows(sb, "mflv_snapshots")
+    points = _rows(sb, "mflv_snapshot_film_points")
+    assert {p["vulture_title"] for p in points} == SAMPLE_TITLES
+    assert all(p["snapshot_id"] == snap["id"] for p in points)
+    assert snap["solved_at"] is not None
+    assert snap.get("solve_error") is None
+
+
+async def test_duplicate_of_unsolved_snapshot_is_solved():
+    sb = _sb(JOB, JOB_2)
+    await snapshot_job.run(sb, JOB, http=_live_client())
+    sb.tables["mflv_snapshot_film_points"] = []
+    sb.tables["mflv_snapshots"][0]["solved_at"] = None
+
+    await snapshot_job.run(sb, JOB_2, http=_live_client())
+
+    assert {p["vulture_title"] for p in _rows(sb, "mflv_snapshot_film_points")} == SAMPLE_TITLES
+    assert _rows(sb, "mflv_snapshots")[0]["solved_at"] is not None
+    assert sb.get_refresh_job(JOB_2, table="mflv_jobs")["progress"]["store"]["solved"] == 1
+
+
+async def test_solved_snapshot_is_not_solved_again(monkeypatch):
+    sb = _sb(JOB, JOB_2)
+    await snapshot_job.run(sb, JOB, http=_live_client())
+
+    def fail(_rows):
+        raise AssertionError("solved twice")
+
+    monkeypatch.setattr(snapshot_job, "solve_film_points", fail)
+    await snapshot_job.run(sb, JOB_2, http=_live_client())
+
+    job = sb.get_refresh_job(JOB_2, table="mflv_jobs")
+    assert job["status"] == "completed"
+    assert job["progress"]["store"]["solved"] == 0
+
+
+async def test_rejected_solve_sets_solve_error_and_completes(monkeypatch):
+    sb = _sb(JOB)
+
+    def reject(_rows):
+        raise SolveRejected("max residual 3.00 exceeds 0.5")
+
+    monkeypatch.setattr(snapshot_job, "solve_film_points", reject)
+    await snapshot_job.run(sb, JOB, http=_live_client())
+
+    [snap] = _rows(sb, "mflv_snapshots")
+    assert snap["solve_error"] == "max residual 3.00 exceeds 0.5"
+    assert snap.get("solved_at") is None
+    assert _rows(sb, "mflv_snapshot_film_points") == []
+    job = sb.get_refresh_job(JOB, table="mflv_jobs")
+    assert job["status"] == "completed"
+    assert [e["phase"] for e in job["errors"]] == ["solve"]
+    assert len(_rows(sb, "mflv_snapshot_players")) == N
