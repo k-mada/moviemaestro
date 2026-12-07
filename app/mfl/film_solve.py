@@ -31,14 +31,14 @@ def solve_film_points(rows: Sequence[FeedRow]) -> dict[str, int | None]:
         a[i, [column[title] for title in row.films]] = 1.0
     b = np.array([row.score for row in owning], dtype=float)
 
-    x, *_ = np.linalg.lstsq(a, b, rcond=None)
+    # One QR serves both steps: A x = b reduces to R x = Q^T b, and R has A's null space.
+    q, r = np.linalg.qr(a)
+    x, *_ = np.linalg.lstsq(r, q.T @ b, rcond=None)
     residual = float(np.abs(a @ x - b).max())
     if residual > MAX_RESIDUAL:
         raise SolveRejected(f"max residual {residual:.2f} exceeds {MAX_RESIDUAL}")
 
-    # A film is determined only if no null-space direction moves its value. R from QR
-    # has A's row space, and keeps the full SVD small with ~31k rosters.
-    r = np.linalg.qr(a, mode="r")
+    # A film is determined only if no null-space direction moves its value.
     _, s, vt = np.linalg.svd(r, full_matrices=True)
     rank = int((s > s.max() * max(a.shape) * np.finfo(float).eps).sum())
     null = vt[rank:]

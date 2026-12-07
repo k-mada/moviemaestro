@@ -76,7 +76,7 @@ def _checkpoint(state: JobState) -> None:
 def _find_snapshot(supabase: Client, content_hash: str) -> dict[str, Any] | None:
     resp = (
         supabase.table("mflv_snapshots")
-        .select("id,load_status,vulture_updated_on")
+        .select("id,load_status,vulture_updated_on,solved_at,solve_error")
         .eq("content_hash", content_hash)
         .limit(1)
         .execute()
@@ -174,12 +174,14 @@ def _refresh_duplicate(supabase: Client, existing: dict[str, Any], fetched: Fetc
 
 def _store(
     supabase: Client, fetched: FetchedFeed, parsed: ParsedFeed, job_id: str, state: JobState
-) -> tuple[StoreOutcome, int]:
+) -> tuple[StoreOutcome, int, bool]:
+    """Returns the outcome, the snapshot id, and whether that snapshot still needs a solve."""
     _checkpoint(state)
     existing = _find_snapshot(supabase, parsed.content_hash)
     if existing is not None and existing["load_status"] == "complete":
         _refresh_duplicate(supabase, existing, fetched)
-        return "duplicate", existing["id"]
+        needs_solve = not (existing.get("solved_at") or existing.get("solve_error"))
+        return "duplicate", existing["id"], needs_solve
     _delete_loading_snapshots(supabase)
 
     raw_path = f"vulture/{parsed.content_hash}.json.gz"
@@ -283,24 +285,12 @@ def _store(
         _checkpoint(state)
         supabase.table("mflv_players").upsert(list(chunk), on_conflict="id").execute()
 
-    return "stored", snapshot_id
+    return "stored", snapshot_id, True
 
 
-def _ensure_solved(
-    supabase: Client, snapshot_id: int, rows: Sequence[FeedRow], state: JobState
-) -> bool:
-    """Write per-film points for a snapshot not yet solved or rejected. A rejected solve
-    is recorded on the snapshot and the job, and does not fail the job."""
-    snap = (
-        supabase.table("mflv_snapshots")
-        .select("solved_at,solve_error")
-        .eq("id", snapshot_id)
-        .limit(1)
-        .execute()
-        .data[0]
-    )
-    if snap.get("solved_at") or snap.get("solve_error"):
-        return False
+def _solve(supabase: Client, snapshot_id: int, rows: Sequence[FeedRow], state: JobState) -> bool:
+    """Write per-film points for a snapshot. A rejected solve is recorded on the
+    snapshot and the job, does not fail the job, and returns False."""
     try:
         points = solve_film_points(rows)
     except SolveRejected as exc:
@@ -326,11 +316,13 @@ def store_snapshot(
     supabase: Client, fetched: FetchedFeed, job_id: str
 ) -> tuple[StoreOutcome, int]:
     """Store one fetched feed and return its snapshot id. A complete snapshot that
-    already holds this content is "duplicate": its last_seen_at moves to this fetch. Deletes every half-loaded snapshot first, which is safe
-    because at most one snapshot job runs at a time. Raises FeedFormatError, and
-    JobCancelled when the job row is cancelled at a batch boundary."""
+    already holds this content is "duplicate": its last_seen_at moves to this fetch.
+    Deletes every half-loaded snapshot first, which is safe because at most one
+    snapshot job runs at a time. Raises FeedFormatError, and JobCancelled when the
+    job row is cancelled at a batch boundary."""
     state = JobState(supabase, job_id, table=JOBS_TABLE)
-    return _store(supabase, fetched, parse_feed(fetched.raw), job_id, state)
+    outcome, snapshot_id, _ = _store(supabase, fetched, parse_feed(fetched.raw), job_id, state)
+    return outcome, snapshot_id
 
 
 async def _get(client: httpx.AsyncClient, url: str) -> httpx.Response:
@@ -388,7 +380,7 @@ async def run(
             fetched = await _fetch_live(client)
             _raise_if_cancelled(state)
             parsed = await asyncio.to_thread(parse_feed, fetched.raw)
-            outcome, snapshot_id = await asyncio.to_thread(
+            outcome, snapshot_id, needs_solve = await asyncio.to_thread(
                 _store, supabase, fetched, parsed, str(job_id), state
             )
             if outcome == "duplicate":
@@ -399,7 +391,9 @@ async def run(
                 counts["players"] += len(parsed.rows)
                 counts["skipped"] += parsed.skipped
                 state.append_log(f"{fetched.source_url}: stored snapshot {snapshot_id}")
-            if await asyncio.to_thread(_ensure_solved, supabase, snapshot_id, parsed.rows, state):
+            if needs_solve and await asyncio.to_thread(
+                _solve, supabase, snapshot_id, parsed.rows, state
+            ):
                 counts["solved"] += 1
                 state.append_log(f"solved film points for snapshot {snapshot_id}")
             state.update_progress("store", **counts)
