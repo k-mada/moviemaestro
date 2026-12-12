@@ -55,7 +55,7 @@ cp -rf source dest          # NOT: cp -r source dest
 
 - Pages (`pages_to_fetch`): every daily chart (`/date/YYYY-MM-DD/`) and weekend chart (`/weekend/YYYYWnn/`, ISO week of its Sunday) from `MFL_SEASON_START` (2026-10-02) to yesterday in ET that is not in `mflv_bom_pages`, plus the last 7 days and last 2 weekends every run, because BOM replaces estimates with actuals. Daily pages go first (a weekend row needs its release). At most 120 per run; 1 s between fetches; BOM's browser-style UA.
 - Each body is keyed by SHA-256 per `(kind, page_key)`. A known hash writes nothing. A page with no table yet stores nothing, so the next run fetches it again. HTTP errors and `BomFormatError` (a missing column header) add a job error and the run continues.
-- Writes: raw gzip to `mflv-raw` at `bom/<kind>/<page_key>/<hash>.html.gz`, the `mflv_bom_pages` row, then `mflv_bom_releases` (daily rows set `release_start = date - days + 1`) and `mflv_box_office` (`To Date` per release per day), or `mflv_box_office_weekends` (the first row, keyed on the Sunday). A weekend whose No. 1 release is not in `mflv_bom_releases` yet is skipped like an empty page.
+- Writes: raw gzip to `mflv-raw` at `bom/<kind>/<page_key>/<hash>.html.gz`, the `mflv_bom_pages` row, then `mflv_bom_releases` (daily rows set `release_start = date - days + 1`) and `mflv_box_office` (`To Date` per release per day), or `mflv_box_office_weekends` (the first row, keyed on the Sunday). A weekend whose No. 1 release is not in `mflv_bom_releases` yet stores nothing and adds a job error; the next run retries it.
 - Cancellation is checked before each page.
 
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:ca08a54f -->

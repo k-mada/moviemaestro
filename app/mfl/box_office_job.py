@@ -9,7 +9,7 @@ import hashlib
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import date, datetime, timedelta
-from typing import Any, Literal
+from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -17,7 +17,15 @@ import httpx
 from supabase import Client
 
 from app.mfl.bom_pages import BomFormatError, parse_daily, parse_weekend_top
-from app.mfl.snapshot_job import BATCH_SIZE, JOBS_TABLE, RAW_BUCKET, _client, _raise_if_cancelled
+from app.mfl.snapshot_job import (
+    JOBS_TABLE,
+    RAW_BUCKET,
+    FeedFetchError,
+    _client,
+    _get,
+    _raise_if_cancelled,
+    _select_all,
+)
 from app.pipeline.job_state import JobCancelled, JobState
 
 log = logging.getLogger("moviemaestro.mfl.box_office_job")
@@ -34,7 +42,8 @@ PHASE = "box_office"
 
 Kind = Literal["daily", "weekend"]
 Page = tuple[Kind, str]
-Outcome = Literal["stored", "unchanged", "empty"]
+Outcome = Literal["stored", "unchanged", "empty", "unknown_release"]
+Seen = set[tuple[str, str, str]]
 
 
 def _weekend_key(sunday: date) -> str:
@@ -47,7 +56,7 @@ def _weekend_end(key: str) -> date:
     return date.fromisocalendar(int(year), int(week), 7)
 
 
-def pages_to_fetch(today_et: date, fetched: set[tuple[str, str]]) -> list[Page]:
+def pages_to_fetch(today_et: date, fetched: set[Page]) -> list[Page]:
     """Unfetched pages since the season start plus the most recent ones, which BOM
     revises after its estimates. Daily pages first: weekends need their releases."""
     last = today_et - timedelta(days=1)
@@ -66,29 +75,9 @@ def _url(kind: Kind, key: str) -> str:
     return f"{BOM_BASE}/{'date' if kind == 'daily' else 'weekend'}/{key}/"
 
 
-def _fetched_pages(supabase: Client) -> set[tuple[str, str]]:
-    pages: set[tuple[str, str]] = set()
-    start = 0
-    while True:
-        rows = (
-            supabase.table("mflv_bom_pages")
-            .select("id,kind,page_key")
-            .order("id")
-            .range(start, start + BATCH_SIZE - 1)
-            .execute()
-            .data
-        )
-        if not rows:
-            return pages
-        pages.update((r["kind"], r["page_key"]) for r in rows)
-        start += BATCH_SIZE
-
-
-def _exists(supabase: Client, table: str, **eq: Any) -> bool:
-    query = supabase.table(table).select(next(iter(eq)))
-    for col, val in eq.items():
-        query = query.eq(col, val)
-    return bool(query.limit(1).execute().data)
+def _seen_pages(supabase: Client) -> Seen:
+    rows = _select_all(supabase, "mflv_bom_pages", "id,kind,page_key,content_hash")
+    return {(r["kind"], r["page_key"], r["content_hash"]) for r in rows}
 
 
 def _insert_page(supabase: Client, kind: Kind, key: str, body: bytes, content_hash: str) -> int:
@@ -112,8 +101,10 @@ def _insert_page(supabase: Client, kind: Kind, key: str, body: bytes, content_ha
     )
 
 
-def _store_daily(supabase: Client, key: str, body: bytes, content_hash: str) -> tuple[Outcome, int]:
-    rows = parse_daily(body.decode("utf-8", errors="replace"))
+def _store_daily(
+    supabase: Client, key: str, html: str, body: bytes, content_hash: str
+) -> tuple[Outcome, int]:
+    rows = parse_daily(html)
     if not rows:
         return "empty", 0
     page_id = _insert_page(supabase, "daily", key, body, content_hash)
@@ -146,16 +137,22 @@ def _store_daily(supabase: Client, key: str, body: bytes, content_hash: str) -> 
 
 
 def _store_weekend(
-    supabase: Client, key: str, body: bytes, content_hash: str
+    supabase: Client, key: str, html: str, body: bytes, content_hash: str
 ) -> tuple[Outcome, int]:
-    top = parse_weekend_top(body.decode("utf-8", errors="replace"))
-    # A release first seen on a weekend chart has no start date yet; a later run retries.
-    if top is None or not _exists(supabase, "mflv_bom_releases", release_id=top.release_id):
+    top = parse_weekend_top(html)
+    if top is None:
         return "empty", 0
+    renamed = (
+        supabase.table("mflv_bom_releases")
+        .update({"title": top.title})
+        .eq("release_id", top.release_id)
+        .execute()
+        .data
+    )
+    # A release first seen on a weekend chart has no start date yet; a later run retries.
+    if not renamed:
+        return "unknown_release", 0
     page_id = _insert_page(supabase, "weekend", key, body, content_hash)
-    supabase.table("mflv_bom_releases").update({"title": top.title}).eq(
-        "release_id", top.release_id
-    ).execute()
     supabase.table("mflv_box_office_weekends").upsert(
         {
             "weekend_end": _weekend_end(key).isoformat(),
@@ -169,23 +166,16 @@ def _store_weekend(
     return "stored", 1
 
 
-def store_page(supabase: Client, kind: Kind, key: str, body: bytes) -> tuple[Outcome, int]:
+def store_page(
+    supabase: Client, kind: Kind, key: str, body: bytes, seen: Seen
+) -> tuple[Outcome, int]:
     """Store one fetched page. Returns the outcome and the fact rows written.
-    "empty" stores nothing, so the page is fetched again next run."""
+    "empty" and "unknown_release" store nothing, so the next run fetches the page again."""
     content_hash = hashlib.sha256(body).hexdigest()
-    if _exists(supabase, "mflv_bom_pages", kind=kind, page_key=key, content_hash=content_hash):
+    if (kind, key, content_hash) in seen:
         return "unchanged", 0
     store = _store_daily if kind == "daily" else _store_weekend
-    return store(supabase, key, body, content_hash)
-
-
-async def _fetch(client: httpx.AsyncClient, url: str) -> bytes:
-    resp = await client.get(
-        url, headers={"User-Agent": USER_AGENT}, timeout=TIMEOUT_SECONDS, follow_redirects=True
-    )
-    if not resp.is_success:
-        raise httpx.HTTPStatusError(f"HTTP {resp.status_code}", request=resp.request, response=resp)
-    return resp.content
+    return store(supabase, key, body.decode("utf-8", errors="replace"), body, content_hash)
 
 
 async def run(
@@ -204,27 +194,37 @@ async def run(
     log.info("box office job %s starting", job_id)
     try:
         state.set_phase(PHASE, **counts)
-        due = pages_to_fetch(today_et, await asyncio.to_thread(_fetched_pages, supabase))
+        seen = await asyncio.to_thread(_seen_pages, supabase)
+        due = pages_to_fetch(today_et, {(kind, key) for kind, key, _ in seen})
         state.append_log(f"{len(due)} pages due")
         async with _client(http) as client:
             for i, (kind, key) in enumerate(due):
                 if i:
                     await sleep(FETCH_GAP_SECONDS)
-                _raise_if_cancelled(state)
+                await asyncio.to_thread(_raise_if_cancelled, state)
+                item = f"{kind} {key}"
                 try:
-                    body = await _fetch(client, _url(kind, key))
-                    outcome, rows = await asyncio.to_thread(store_page, supabase, kind, key, body)
-                except (httpx.HTTPError, BomFormatError) as exc:
-                    state.add_error(PHASE, f"{kind} {key}", exc)
+                    resp = await _get(
+                        client, _url(kind, key), user_agent=USER_AGENT, timeout=TIMEOUT_SECONDS
+                    )
+                    outcome, rows = await asyncio.to_thread(
+                        store_page, supabase, kind, key, resp.content, seen
+                    )
+                except (FeedFetchError, BomFormatError) as exc:
+                    await asyncio.to_thread(state.add_error, PHASE, item, exc)
                     continue
                 if outcome == "stored":
                     counts["pages"] += 1
                     counts["rows"] += rows
                 elif outcome == "unchanged":
                     counts["unchanged"] += 1
+                elif outcome == "unknown_release":
+                    await asyncio.to_thread(
+                        state.add_error, PHASE, item, "No. 1 release not on a daily chart yet"
+                    )
                 else:
-                    state.append_log(f"{kind} {key}: no data yet")
-                state.update_progress(PHASE, **counts)
+                    state.append_log(f"{item}: no data yet")
+                await asyncio.to_thread(state.update_progress, PHASE, **counts)
         state.flush_progress()
         state.complete()
     except JobCancelled:

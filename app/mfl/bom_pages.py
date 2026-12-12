@@ -4,7 +4,7 @@ chart pages. Columns are found by header text, so a reordered table still parses
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from html.parser import HTMLParser
 
 _RELEASE_HREF = re.compile(r"^/release/(rl\d+)")
@@ -33,8 +33,12 @@ class WeekendTop:
 
 @dataclass
 class _Cell:
-    text: str
-    release_id: str | None
+    parts: list[str] = field(default_factory=list)
+    release_id: str | None = None
+
+    @property
+    def text(self) -> str:
+        return " ".join("".join(self.parts).split())
 
 
 class _TableParser(HTMLParser):
@@ -45,42 +49,38 @@ class _TableParser(HTMLParser):
         self.headers: list[str] = []
         self.rows: list[list[_Cell]] = []
         self.found = False
-        self._depth = 0
-        self._cell: list[str] | None = None
-        self._cell_release: str | None = None
-        self._in_th = False
+        self._done = False
         self._row: list[_Cell] | None = None
+        self._cell: _Cell | None = None
+
+    def _active(self) -> bool:
+        return self.found and not self._done
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag == "table":
-            if self.found and self._depth == 0:
-                return
+        if tag == "table" and not self.found:
             self.found = True
-            self._depth += 1
+        elif not self._active():
             return
-        if self._depth == 0:
-            return
-        if tag == "tr":
+        elif tag == "tr":
             self._row = []
         elif tag in ("th", "td"):
-            self._in_th = tag == "th"
-            self._cell, self._cell_release = [], None
+            self._cell = _Cell()
         elif tag == "a" and self._cell is not None:
             match = _RELEASE_HREF.match(dict(attrs).get("href") or "")
             if match:
-                self._cell_release = match.group(1)
+                self._cell.release_id = match.group(1)
 
     def handle_endtag(self, tag: str) -> None:
-        if self._depth == 0:
+        if not self._active():
             return
         if tag == "table":
-            self._depth -= 1
-        elif tag in ("th", "td") and self._cell is not None:
-            text = " ".join("".join(self._cell).split())
-            if self._in_th:
-                self.headers.append(text)
-            elif self._row is not None:
-                self._row.append(_Cell(text, self._cell_release))
+            self._done = True
+        elif tag == "th" and self._cell is not None:
+            self.headers.append(self._cell.text)
+            self._cell = None
+        elif tag == "td" and self._cell is not None:
+            if self._row is not None:
+                self._row.append(self._cell)
             self._cell = None
         elif tag == "tr" and self._row:
             self.rows.append(self._row)
@@ -88,7 +88,7 @@ class _TableParser(HTMLParser):
 
     def handle_data(self, data: str) -> None:
         if self._cell is not None:
-            self._cell.append(data)
+            self._cell.parts.append(data)
 
 
 def _table(html: str) -> _TableParser | None:
@@ -106,15 +106,8 @@ def _columns(parser: _TableParser, required: tuple[str, ...]) -> dict[str, int]:
     return index
 
 
-def _money(text: str) -> int:
-    digits = text.replace("$", "").replace(",", "")
-    if not digits.isdigit():
-        raise BomFormatError(f"not a dollar amount: {text!r}")
-    return int(digits)
-
-
 def _int(text: str) -> int:
-    digits = text.replace(",", "")
+    digits = text.replace("$", "").replace(",", "")
     if not digits.isdigit():
         raise BomFormatError(f"not a number: {text!r}")
     return int(digits)
@@ -140,7 +133,7 @@ def parse_daily(html: str) -> list[DailyRow]:
             DailyRow(
                 release_id,
                 title,
-                _money(cells[col["To Date"]].text),
+                _int(cells[col["To Date"]].text),
                 _int(cells[col["Days"]].text),
                 cells[col["Estimated"]].text == "true",
             )
@@ -159,6 +152,6 @@ def parse_weekend_top(html: str) -> WeekendTop | None:
     return WeekendTop(
         release_id,
         title,
-        _money(cells[col["Gross"]].text),
+        _int(cells[col["Gross"]].text),
         cells[col["Estimated"]].text == "true",
     )

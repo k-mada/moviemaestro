@@ -131,6 +131,8 @@ async def test_weekend_with_unknown_release_is_skipped_and_retried():
 
     assert sb.tables.get("mflv_box_office_weekends", []) == []
     assert all(p["kind"] != "weekend" for p in sb.tables.get("mflv_bom_pages", []))
+    weekend_errors = [e for e in _job(sb)["errors"] if e["item"] == "weekend 2026W40"]
+    assert [e["error"] for e in weekend_errors] == ["No. 1 release not on a daily chart yet"]
 
 
 async def test_unchanged_page_writes_nothing():
