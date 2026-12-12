@@ -325,12 +325,18 @@ def store_snapshot(
     return outcome, snapshot_id
 
 
-async def _get(client: httpx.AsyncClient, url: str) -> httpx.Response:
+async def _get(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    user_agent: str = USER_AGENT,
+    timeout: float = TIMEOUT_SECONDS,
+) -> httpx.Response:
     try:
         resp = await client.get(
             url,
-            headers={"User-Agent": USER_AGENT},
-            timeout=TIMEOUT_SECONDS,
+            headers={"User-Agent": user_agent},
+            timeout=timeout,
             follow_redirects=True,
         )
     except httpx.HTTPError as exc:

@@ -36,7 +36,7 @@ from uuid import UUID
 # Mirrors the RPC's identity guard: only a real, non-zero TMDB movie/tv id.
 _TMDB_ID = re.compile(r"/(movie|tv)/[1-9][0-9]*/?$")
 
-_BIGSERIAL_TABLES = {"mflv_snapshots", "mflv_players"}
+_BIGSERIAL_TABLES = {"mflv_snapshots", "mflv_players", "mflv_bom_pages"}
 
 
 @dataclass

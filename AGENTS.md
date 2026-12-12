@@ -49,6 +49,15 @@ cp -rf source dest          # NOT: cp -r source dest
 - Per-film points (`app/mfl/film_solve.py`): after the store, stored or duplicate, a snapshot with neither `solved_at` nor `solve_error` is solved by least squares (numpy) over every roster that owns a film, and written to `mflv_snapshot_film_points` (`points` NULL for a film the rosters cannot separate), then `solved_at` is set. A max residual over 0.5 sets `solve_error`, adds a `solve` error to the job, writes no points, and the job still completes. Progress counts `solved`.
 - Feed rows map to stable player ids through `app/mfl/player_matching.py`. A same-name row whose roster differs by more than one title is a different player (rosters never change). Ambiguous rows become new players and one aggregated `match` error on the job (count plus the first 20 names).
 
+## MFL Box Office Mojo
+
+`POST /mfl/box-office` (same auth and body as `/mfl/vulture-snapshot`) runs `app/mfl/box_office_job.run`, phase `box_office`, counters `pages` / `unchanged` / `rows`. It writes only facts; bpdiscord derives box-office points per request.
+
+- Pages (`pages_to_fetch`): every daily chart (`/date/YYYY-MM-DD/`) and weekend chart (`/weekend/YYYYWnn/`: the week of its Friday in that calendar year, Jan 1–7 = W01; not ISO) from `MFL_SEASON_START` (2026-10-02) to yesterday in ET that is not in `mflv_bom_pages`, plus the last 7 days and last 2 weekends every run, because BOM replaces estimates with actuals. Daily pages go first (a weekend row needs its release). At most 120 per run; 1 s between fetches; UA `Mozilla/5.0 (compatible; moviemaestro/1.0; …)`.
+- Each page is keyed by the SHA-256 of its parsed chart per `(kind, page_key)`; the raw HTML carries per-request ids. A known hash writes nothing. A page with no table yet stores nothing, so the next run fetches it again. Any per-page failure (HTTP, `BomFormatError` for a missing column header, a DB write) adds a job error and the run continues. A failed fact write deletes its page row, so the page is fetched again. Rows with fewer cells than the headers, and releases with a `-` total or day count, are skipped.
+- Writes: raw gzip to `mflv-raw` at `bom/<kind>/<page_key>/<hash>.html.gz`, the `mflv_bom_pages` row, then `mflv_bom_releases` (daily rows set `release_start = date - days + 1`) and `mflv_box_office` (`To Date` per release per day), or `mflv_box_office_weekends` (the first row, keyed on the Sunday). A weekend whose No. 1 release is not in `mflv_bom_releases` yet stores nothing and adds a job error; the next run retries it.
+- Cancellation is checked before each page.
+
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:ca08a54f -->
 ## Beads Issue Tracker
 

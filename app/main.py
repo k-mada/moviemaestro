@@ -9,7 +9,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
 from app.db import get_supabase
-from app.mfl import snapshot_job
+from app.mfl import box_office_job, snapshot_job
 from app.pipeline import backfill_years, orchestrator, user_rss
 from app.settings import Settings, get_settings
 
@@ -233,3 +233,14 @@ async def vulture_snapshot(payload: VultureSnapshotRequest) -> StartResponse:
         payload.job_id,
         snapshot_job.run(get_supabase(), payload.job_id),
     )
+
+
+@app.post(
+    "/mfl/box-office",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=StartResponse,
+    dependencies=[Depends(require_worker_secret)],
+)
+async def box_office(payload: StartRequest) -> StartResponse:
+    log.info("box-office request received: job_id=%s", payload.job_id)
+    return _track(payload.job_id, box_office_job.run(get_supabase(), payload.job_id))
