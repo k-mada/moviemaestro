@@ -49,6 +49,15 @@ cp -rf source dest          # NOT: cp -r source dest
 - Per-film points (`app/mfl/film_solve.py`): after the store, stored or duplicate, a snapshot with neither `solved_at` nor `solve_error` is solved by least squares (numpy) over every roster that owns a film, and written to `mflv_snapshot_film_points` (`points` NULL for a film the rosters cannot separate), then `solved_at` is set. A max residual over 0.5 sets `solve_error`, adds a `solve` error to the job, writes no points, and the job still completes. Progress counts `solved`.
 - Feed rows map to stable player ids through `app/mfl/player_matching.py`. A same-name row whose roster differs by more than one title is a different player (rosters never change). Ambiguous rows become new players and one aggregated `match` error on the job (count plus the first 20 names).
 
+## MFL Box Office Mojo
+
+`POST /mfl/box-office` (same auth and body as `/mfl/vulture-snapshot`) runs `app/mfl/box_office_job.run`, phase `box_office`, counters `pages` / `unchanged` / `rows`. It writes only facts; bpdiscord derives box-office points per request.
+
+- Pages (`pages_to_fetch`): every daily chart (`/date/YYYY-MM-DD/`) and weekend chart (`/weekend/YYYYWnn/`, ISO week of its Sunday) from `MFL_SEASON_START` (2026-10-02) to yesterday in ET that is not in `mflv_bom_pages`, plus the last 7 days and last 2 weekends every run, because BOM replaces estimates with actuals. Daily pages go first (a weekend row needs its release). At most 120 per run; 1 s between fetches; BOM's browser-style UA.
+- Each body is keyed by SHA-256 per `(kind, page_key)`. A known hash writes nothing. A page with no table yet stores nothing, so the next run fetches it again. HTTP errors and `BomFormatError` (a missing column header) add a job error and the run continues.
+- Writes: raw gzip to `mflv-raw` at `bom/<kind>/<page_key>/<hash>.html.gz`, the `mflv_bom_pages` row, then `mflv_bom_releases` (daily rows set `release_start = date - days + 1`) and `mflv_box_office` (`To Date` per release per day), or `mflv_box_office_weekends` (the first row, keyed on the Sunday). A weekend whose No. 1 release is not in `mflv_bom_releases` yet is skipped like an empty page.
+- Cancellation is checked before each page.
+
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:ca08a54f -->
 ## Beads Issue Tracker
 
