@@ -11,13 +11,14 @@ from uuid import UUID
 import httpx
 
 from app.mfl import box_office_job
-from app.mfl.box_office_job import pages_to_fetch
+from app.mfl.bom_pages import parse_daily
+from app.mfl.box_office_job import _weekend_end, _weekend_key, pages_to_fetch
 from tests.fakes import FakeSupabase
 
 FIXTURES = Path(__file__).parent / "fixtures"
 DAILY = (FIXTURES / "bom_daily_2026-11-29.html").read_bytes()
 WEEKEND = (FIXTURES / "bom_weekend_2026W48.html").read_bytes()
-DAILY_HASH = hashlib.sha256(DAILY).hexdigest()
+DAILY_HASH = hashlib.sha256(repr(parse_daily(DAILY.decode())).encode()).hexdigest()
 JOB = UUID("11111111-2222-3333-4444-555555555555")
 OCT_2_URL = "https://www.boxofficemojo.com/date/2026-10-02/"
 OCT_3_URL = "https://www.boxofficemojo.com/date/2026-10-03/"
@@ -158,7 +159,8 @@ async def test_empty_page_is_skipped_and_retried():
 
     assert sb.tables.get("mflv_bom_pages", []) == []
     assert sb.uploads == []
-    assert pages_to_fetch(OCT_3, set()) == [("daily", "2026-10-02")]
+    fetched = {(p["kind"], p["page_key"]) for p in sb.tables.get("mflv_bom_pages", [])}
+    assert pages_to_fetch(OCT_3, fetched) == [("daily", "2026-10-02")]
 
 
 async def test_format_error_records_job_error_and_continues():
@@ -204,3 +206,52 @@ async def test_cancel_stops_before_next_page():
 
     assert [p["page_key"] for p in sb.tables["mflv_bom_pages"]] == ["2026-10-02"]
     assert _job(sb)["status"] == "cancelled"
+
+
+def test_weekend_key_follows_bom_numbering():
+    assert _weekend_key(date(2026, 11, 29)) == "2026W48"
+    assert _weekend_key(date(2026, 10, 4)) == "2026W40"
+    assert _weekend_key(date(2027, 1, 3)) == "2027W01"
+    assert _weekend_key(date(2022, 1, 2)) == "2021W53"
+    for sunday in (date(2026, 11, 29), date(2027, 1, 3), date(2022, 1, 2), date(2027, 1, 10)):
+        assert _weekend_end(_weekend_key(sunday)) == sunday
+
+
+async def test_same_chart_with_new_request_ids_is_unchanged():
+    sb = _sb()
+    await _run(sb, {OCT_2_URL: httpx.Response(200, content=DAILY)}, OCT_3)
+    reloaded = DAILY.replace(b"</body>", b"<script>var ue_id = 'S970DJR3';</script></body>")
+
+    await _run(sb, {OCT_2_URL: httpx.Response(200, content=reloaded)}, OCT_3)
+
+    assert len(sb.tables["mflv_bom_pages"]) == 1
+    assert _job(sb)["progress"]["box_office"]["unchanged"] == 1
+
+
+async def test_failed_fact_write_leaves_no_page_row_and_continues():
+    sb = _sb()
+    table = sb.table
+    failed: list[str] = []
+
+    def failing_table(name):
+        t = table(name)
+        if name == "mflv_box_office" and not failed:
+            failed.append(name)
+
+            def boom(*_, **__):
+                raise RuntimeError("upsert timed out")
+
+            t.upsert = boom
+        return t
+
+    sb.table = failing_table
+    await _run(
+        sb,
+        {OCT_2_URL: httpx.Response(200, content=DAILY), OCT_3_URL: httpx.Response(200, content=DAILY)},
+        OCT_4,
+    )
+
+    assert [p["page_key"] for p in sb.tables["mflv_bom_pages"]] == ["2026-10-03"]
+    job = _job(sb)
+    assert job["status"] == "completed"
+    assert [e["item"] for e in job["errors"]] == ["daily 2026-10-02"]

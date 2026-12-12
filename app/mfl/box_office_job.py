@@ -16,11 +16,10 @@ from zoneinfo import ZoneInfo
 import httpx
 from supabase import Client
 
-from app.mfl.bom_pages import BomFormatError, parse_daily, parse_weekend_top
+from app.mfl.bom_pages import DailyRow, WeekendTop, parse_daily, parse_weekend_top
 from app.mfl.snapshot_job import (
     JOBS_TABLE,
     RAW_BUCKET,
-    FeedFetchError,
     _client,
     _get,
     _raise_if_cancelled,
@@ -47,13 +46,17 @@ Seen = set[tuple[str, str, str]]
 
 
 def _weekend_key(sunday: date) -> str:
-    year, week, _ = sunday.isocalendar()
-    return f"{year}W{week:02d}"
+    """BOM numbers weekends by their Friday's week of its calendar year: Jan 1-7 is W01,
+    so Fri Dec 31 2021 is 2021W53 and Fri Jan 1 2027 is 2027W01. Not ISO weeks."""
+    friday = sunday - timedelta(days=2)
+    return f"{friday.year}W{(friday.timetuple().tm_yday - 1) // 7 + 1:02d}"
 
 
 def _weekend_end(key: str) -> date:
-    year, week = key.split("W")
-    return date.fromisocalendar(int(year), int(week), 7)
+    year, week = (int(part) for part in key.split("W"))
+    jan_1 = date(year, 1, 1)
+    first_friday = jan_1 + timedelta(days=(4 - jan_1.weekday()) % 7)
+    return first_friday + timedelta(weeks=week - 1, days=2)
 
 
 def pages_to_fetch(today_et: date, fetched: set[Page]) -> list[Page]:
@@ -101,13 +104,7 @@ def _insert_page(supabase: Client, kind: Kind, key: str, body: bytes, content_ha
     )
 
 
-def _store_daily(
-    supabase: Client, key: str, html: str, body: bytes, content_hash: str
-) -> tuple[Outcome, int]:
-    rows = parse_daily(html)
-    if not rows:
-        return "empty", 0
-    page_id = _insert_page(supabase, "daily", key, body, content_hash)
+def _write_daily(supabase: Client, key: str, rows: list[DailyRow], page_id: int) -> int:
     on = date.fromisoformat(key)
     supabase.table("mflv_bom_releases").upsert(
         [
@@ -133,26 +130,10 @@ def _store_daily(
         ],
         on_conflict="release_id,date",
     ).execute()
-    return "stored", len(rows)
+    return len(rows)
 
 
-def _store_weekend(
-    supabase: Client, key: str, html: str, body: bytes, content_hash: str
-) -> tuple[Outcome, int]:
-    top = parse_weekend_top(html)
-    if top is None:
-        return "empty", 0
-    renamed = (
-        supabase.table("mflv_bom_releases")
-        .update({"title": top.title})
-        .eq("release_id", top.release_id)
-        .execute()
-        .data
-    )
-    # A release first seen on a weekend chart has no start date yet; a later run retries.
-    if not renamed:
-        return "unknown_release", 0
-    page_id = _insert_page(supabase, "weekend", key, body, content_hash)
+def _write_weekend(supabase: Client, key: str, top: WeekendTop, page_id: int) -> int:
     supabase.table("mflv_box_office_weekends").upsert(
         {
             "weekend_end": _weekend_end(key).isoformat(),
@@ -163,19 +144,44 @@ def _store_weekend(
         },
         on_conflict="weekend_end",
     ).execute()
-    return "stored", 1
+    return 1
+
+
+def _rename_release(supabase: Client, top: WeekendTop) -> bool:
+    return bool(
+        supabase.table("mflv_bom_releases")
+        .update({"title": top.title})
+        .eq("release_id", top.release_id)
+        .execute()
+        .data
+    )
 
 
 def store_page(
     supabase: Client, kind: Kind, key: str, body: bytes, seen: Seen
 ) -> tuple[Outcome, int]:
     """Store one fetched page. Returns the outcome and the fact rows written.
-    "empty" and "unknown_release" store nothing, so the next run fetches the page again."""
-    content_hash = hashlib.sha256(body).hexdigest()
+    "empty" and "unknown_release" store nothing, so the next run fetches the page again.
+    The hash covers the parsed chart: BOM's HTML changes per request."""
+    html = body.decode("utf-8", errors="replace")
+    parsed = parse_daily(html) if kind == "daily" else parse_weekend_top(html)
+    if not parsed:
+        return "empty", 0
+    content_hash = hashlib.sha256(repr(parsed).encode()).hexdigest()
     if (kind, key, content_hash) in seen:
         return "unchanged", 0
-    store = _store_daily if kind == "daily" else _store_weekend
-    return store(supabase, key, body.decode("utf-8", errors="replace"), body, content_hash)
+    # A release first seen on a weekend chart has no start date yet; a later run retries.
+    if isinstance(parsed, WeekendTop) and not _rename_release(supabase, parsed):
+        return "unknown_release", 0
+    page_id = _insert_page(supabase, kind, key, body, content_hash)
+    try:
+        if isinstance(parsed, WeekendTop):
+            return "stored", _write_weekend(supabase, key, parsed, page_id)
+        return "stored", _write_daily(supabase, key, parsed, page_id)
+    except Exception:
+        # Without its facts the page row would mark this chart as already stored.
+        supabase.table("mflv_bom_pages").delete().eq("id", page_id).execute()
+        raise
 
 
 async def run(
@@ -210,7 +216,7 @@ async def run(
                     outcome, rows = await asyncio.to_thread(
                         store_page, supabase, kind, key, resp.content, seen
                     )
-                except (FeedFetchError, BomFormatError) as exc:
+                except Exception as exc:  # noqa: BLE001
                     await asyncio.to_thread(state.add_error, PHASE, item, exc)
                     continue
                 if outcome == "stored":

@@ -50,3 +50,17 @@ def test_estimated_flag_read_from_its_column():
     html = DAILY[:last_cell] + 'hidden">true</td>' + DAILY[last_cell + len('hidden">false</td>') :]
 
     assert parse_daily(html)[0].is_estimate is True
+
+
+def test_short_row_is_skipped():
+    note = '<tr><td colspan="13">Estimates updated Monday</td></tr>'
+    html = DAILY.replace("</table>", note + "</table>")
+
+    assert len(parse_daily(html)) == 3
+
+
+def test_row_with_placeholder_to_date_is_skipped():
+    html = DAILY.replace(">$231,195,915<", ">-<", 1)
+
+    rows = parse_daily(html)
+    assert len(rows) == 2 and all(r.release_id != "rl2490269697" for r in rows)

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 
 _RELEASE_HREF = re.compile(r"^/release/(rl\d+)")
+_PLACEHOLDERS = {"-", ""}
 
 
 class BomFormatError(ValueError):
@@ -120,21 +121,31 @@ def _release(cells: list[_Cell], col: int) -> tuple[str, str]:
     return cell.release_id, cell.text
 
 
+def _complete(parser: _TableParser, col: dict[str, int]) -> list[list[_Cell]]:
+    """Body rows with every needed column; a note row spanning the table has fewer cells."""
+    need = max(col.values())
+    return [cells for cells in parser.rows if len(cells) > need]
+
+
 def parse_daily(html: str) -> list[DailyRow]:
-    """Every release on a daily chart. [] when BOM has no data for the date yet."""
+    """Every release on a daily chart. [] when BOM has no data for the date yet.
+    A release with a placeholder ("-") total or day count is left out."""
     parser = _table(html)
     if parser is None:
         return []
     col = _columns(parser, ("Release", "To Date", "Days", "Estimated"))
     rows = []
-    for cells in parser.rows:
+    for cells in _complete(parser, col):
+        to_date, days = cells[col["To Date"]].text, cells[col["Days"]].text
+        if to_date in _PLACEHOLDERS or days in _PLACEHOLDERS:
+            continue
         release_id, title = _release(cells, col["Release"])
         rows.append(
             DailyRow(
                 release_id,
                 title,
-                _int(cells[col["To Date"]].text),
-                _int(cells[col["Days"]].text),
+                _int(to_date),
+                _int(days),
                 cells[col["Estimated"]].text == "true",
             )
         )
@@ -147,7 +158,10 @@ def parse_weekend_top(html: str) -> WeekendTop | None:
     if parser is None or not parser.rows:
         return None
     col = _columns(parser, ("Release", "Gross", "Estimated"))
-    cells = parser.rows[0]
+    rows = _complete(parser, col)
+    if not rows:
+        return None
+    cells = rows[0]
     release_id, title = _release(cells, col["Release"])
     return WeekendTop(
         release_id,
