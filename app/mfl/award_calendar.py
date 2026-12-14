@@ -14,6 +14,8 @@ from app.mfl.vulture_feed import parse_long_date
 CALENDAR_MARKER = "See the calendar below"
 CATCH_ALL = "*"
 
+_BOLD_TAGS = {"strong", "b"}
+
 _POINTS = re.compile(r"^(?P<rule>.+?):\s*(?P<points>\d+) points?$")
 _GROUP = re.compile(r"^(?:Nomination|Win) in the following categories$")
 _ANY = re.compile(r"\bany\b", re.IGNORECASE)
@@ -42,7 +44,7 @@ class CalendarEvent:
 
 class _ParagraphParser(HTMLParser):
     """`(starts_bold, text)` for each line of the <p> elements after the calendar marker,
-    up to the next <h2>."""
+    up to the end of the section that holds the calendar (or the next <h2>)."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -54,7 +56,7 @@ class _ParagraphParser(HTMLParser):
         self._bold_start: bool | None = None
 
     def _flush(self) -> None:
-        text = " ".join("".join(self._line).replace("\ufeff", "").split())
+        text = " ".join("".join(self._line).replace("\ufeff", "").replace("\u2019", "'").split())
         if text:
             self.lines.append((bool(self._bold_start), text))
         self._line, self._bold_start = [], None
@@ -66,14 +68,16 @@ class _ParagraphParser(HTMLParser):
             self.phase = "after"
         elif tag == "p":
             self._in_p = True
-        elif tag == "br" and self._in_p:
+        elif tag == "br" and self._in_p and self.phase == "in":
             self._flush()
-        elif tag == "strong":
+        elif tag in _BOLD_TAGS:
             self._in_strong = True
 
     def handle_endtag(self, tag: str) -> None:
-        if tag == "strong":
+        if tag in _BOLD_TAGS:
             self._in_strong = False
+        elif tag == "section" and self.phase == "in":
+            self.phase = "after"
         elif tag == "p" and self._in_p:
             self._in_p = False
             if self.phase == "in":
@@ -90,8 +94,7 @@ class _ParagraphParser(HTMLParser):
         self._line.append(data)
 
 
-def _identity(title: str) -> tuple[str, Kind]:
-    name = title.replace("’", "'")
+def _identity(name: str) -> tuple[str, Kind]:
     if name.endswith(" Nominations"):
         return name.removesuffix(" Nominations"), "nominations"
     if name.endswith(" Shortlists"):
@@ -129,6 +132,11 @@ def parse_calendar(html: str) -> list[CalendarEvent]:
         cats = tuple(CalendarCategory(label, pts) for label, pts in categories.items())
         events.append(CalendarEvent(name, kind, announced, cats))
 
+    def add(label: str, value: int) -> None:
+        if label in categories:
+            raise CalendarFormatError(f"label {label!r} appears twice in {title!r}")
+        categories[label] = value
+
     for bold, line in parser.lines:
         if bold and not line.startswith("➼"):
             finish()
@@ -141,14 +149,14 @@ def parse_calendar(html: str) -> list[CalendarEvent]:
         elif line.startswith("➼"):
             if group_points is None:
                 raise CalendarFormatError(f"category {line!r} outside a points group in {title!r}")
-            categories[line.removeprefix("➼").strip()] = group_points
+            add(line.removeprefix("➼").strip(), group_points)
         elif points := _POINTS.match(line):
             rule, value = points.group("rule").strip(), int(points.group("points"))
             if _GROUP.match(rule):
                 group_points = value
             else:
                 group_points = None
-                categories[_rule_label(rule)] = value
+                add(_rule_label(rule), value)
         else:
             raise CalendarFormatError(f"unrecognised line in {title!r}: {line!r}")
     finish()

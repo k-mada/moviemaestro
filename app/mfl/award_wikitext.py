@@ -11,10 +11,12 @@ _REF = re.compile(r"<ref[^>]*/>|<ref[^>]*>.*?</ref>", re.IGNORECASE)
 _TAG = re.compile(r"<[^>]+>")
 _LINK = re.compile(r"\[\[(?:[^|\]]*\|)?([^\]]*)\]\]")
 _ONLY_LINK = re.compile(r"^\[\[(?P<target>[^|\]]+)(?:\|[^\]]*)?\]\]$")
-_ITALIC = re.compile(r"(?<!')''(?!')(?P<body>.+?)(?<!')''(?!')")
+_ITALIC = re.compile(r"(?<!')''(?!')(?P<body>.+?)(?<!')''(?!'')")
 _FILM_SUFFIX = re.compile(r"\s*\([^)]*\bfilm\)$")
 _ILL = re.compile(r"\{\{\s*ill\|(?P<target>[^|}]+)(?P<rest>[^}]*)\}\}", re.IGNORECASE)
 _ILL_LT = re.compile(r"\|lt=(?P<lt>[^|}]+)")
+_DAGGER = re.compile(r"\{\{\s*(?:double-dagger|dagger|‡)\s*\}\}", re.IGNORECASE)
+_NAME_TEMPLATE = re.compile(r"\{\{\s*(?:sortname|nowrap)\|(?P<args>[^{}]*)\}\}", re.IGNORECASE)
 _WIN_MARK = "‡"
 _BOLD = "'''"
 
@@ -63,6 +65,24 @@ def _strip_templates(text: str) -> str:
     return "".join(out)
 
 
+def _name_text(match: re.Match[str]) -> str:
+    parts = [p for p in match.group("args").split("|") if p and "=" not in p]
+    return " ".join(parts[:2])
+
+
+def _cell_content(line: str) -> str:
+    """The text after a cell's attributes: `| attrs | content` or `| content`."""
+    depth = 0
+    for i, ch in enumerate(line[1:], start=1):
+        if ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth = max(0, depth - 1)
+        elif ch == "|" and depth == 0:
+            return line[i + 1 :].strip()
+    return line[1:].strip()
+
+
 def _ill_to_link(match: re.Match[str]) -> str:
     target = match.group("target").strip()
     label = _ILL_LT.search(match.group("rest"))
@@ -83,9 +103,14 @@ def _category_name(args: str) -> str:
 
 
 def _nominee(category: str, line: str) -> WikiNominee:
-    body = _strip_templates(_ILL.sub(_ill_to_link, _REF.sub("", line.lstrip("*")))).strip()
+    body = _REF.sub("", line.lstrip("*"))
+    body = _NAME_TEMPLATE.sub(_name_text, _DAGGER.sub(_WIN_MARK, _ILL.sub(_ill_to_link, body)))
+    body = _strip_templates(body).strip()
     is_win = body.startswith(_BOLD) or _WIN_MARK in body
-    body = _TAG.sub("", body.replace(_BOLD, ""))
+    if body.startswith(_BOLD):
+        last = body.rfind(_BOLD)
+        body = body[len(_BOLD) : last] + body[last + len(_BOLD) :] if last > 0 else body[3:]
+    body = _TAG.sub("", body)
     film_title = film_link = None
     if italic := _ITALIC.search(body):
         film = italic.group("body").strip()
@@ -121,7 +146,8 @@ def parse_award_tables(wikitext: str) -> list[WikiNominee]:
         elif stripped.startswith("|"):
             cell += 1
             category = headers[cell] if cell < len(headers) else None
-        elif category and stripped.startswith(("*", _BOLD)):
+            stripped = _cell_content(stripped)
+        if category and stripped.startswith(("*", _BOLD)):
             row = _nominee(category, stripped)
             if row.film_title and (category, row.nominee_text) not in seen:
                 seen.add((category, row.nominee_text))

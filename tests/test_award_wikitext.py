@@ -124,3 +124,35 @@ def test_wiki_pages_name_calendar_events():
     calendar = (FIXTURES / "vulture_hub_calendar.html").read_text()
     names = {e.name for e in parse_calendar(calendar)}
     assert set(WIKI_PAGES) <= names
+
+
+def test_dagger_template_marks_a_win():
+    line = "* {{sortname|Paul Thomas|Anderson}} – ''[[One Battle After Another]]'' {{double-dagger}}"
+    [row] = parse_award_tables(_cell("Best Director", line))
+
+    assert row.is_win
+    assert row.nominee_text.startswith("Paul Thomas Anderson")
+
+
+def test_sortname_nominees_for_one_film_both_count():
+    rows = parse_award_tables(
+        _cell("Best Actor", "* {{sortname|A|B}} – ''[[Film X]]''", "* {{sortname|C|D}} – ''[[Film X]]''")
+    )
+
+    assert len(rows) == 2
+
+
+def test_inline_cell_content_in_a_header_table():
+    table = (
+        '{| class="wikitable"\n! [[X|Best Picture]]\n|-\n'
+        "| '''''[[Hamnet]]'''''\n* ''[[Other]]''\n|}\n"
+    )
+    rows = parse_award_tables(table)
+
+    assert [(r.film_title, r.is_win) for r in rows] == [("Hamnet", True), ("Other", False)]
+
+
+def test_possessive_after_the_title_keeps_the_film():
+    [row] = parse_award_tables(_cell("Best Actor", "* [[Actor B]] – ''[[Film]]'''s Hero"))
+
+    assert row.film_title == "Film"

@@ -67,3 +67,36 @@ def test_oscars_best_picture_line():
 def test_missing_calendar_raises():
     with pytest.raises(CalendarFormatError):
         parse_calendar("<html></html>")
+
+
+def _hub(body: str) -> str:
+    return (
+        "<p><strong>How it works</strong><br/>Pick ten films.</p>"
+        "<p>Points for nominations and wins. See the calendar below<br/>for points.</p>"
+        f'<section class="accordion">{body}</section>'
+        "<p>Good luck to all players.</p><h2>Leaderboard</h2>"
+    )
+
+
+GOTHAM = (
+    "<p><b>Gotham Awards Nominations</b><br/><em>October 27, 2026</em></p>"
+    "<p>Nomination in the following categories: 10 points<br/>➼ Children’s Film</p>"
+)
+
+
+def test_text_outside_the_calendar_is_ignored():
+    [event] = parse_calendar(_hub(GOTHAM))
+
+    assert (event.name, event.announced_on) == ("Gotham Awards", date(2026, 10, 27))
+
+
+def test_b_tag_marks_a_title_and_labels_use_straight_apostrophes():
+    [event] = parse_calendar(_hub(GOTHAM))
+
+    assert event.categories[0].label == "Children's Film"
+
+
+def test_label_twice_in_one_event_raises():
+    body = GOTHAM + "<p>Nomination in any category: 5 points</p><p>Win in any category: 9 points</p>"
+    with pytest.raises(CalendarFormatError):
+        parse_calendar(_hub(body))
