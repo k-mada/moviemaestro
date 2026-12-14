@@ -105,11 +105,14 @@ def parse_feed(raw: bytes) -> ParsedFeed:
     return ParsedFeed(tuple(rows), skipped, hashlib.sha256(decoded).hexdigest(), decoded)
 
 
-def parse_hub_updated_on(html: str) -> date | None:
-    match = _HUB_UPDATED.search(html)
-    if not match:
-        return None
+def parse_long_date(text: str) -> date | None:
+    """Parses Vulture's "December 3, 2026" dates; None for anything else."""
     try:
-        return datetime.strptime(match.group(1), "%B %d, %Y").date()
+        return datetime.strptime(text.strip(), "%B %d, %Y").date()
     except ValueError:
         return None
+
+
+def parse_hub_updated_on(html: str) -> date | None:
+    match = _HUB_UPDATED.search(html)
+    return parse_long_date(match.group(1)) if match else None

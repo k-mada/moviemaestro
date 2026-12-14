@@ -5,15 +5,15 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date
 from html.parser import HTMLParser
 from typing import Literal
+
+from app.mfl.vulture_feed import parse_long_date
 
 CALENDAR_MARKER = "See the calendar below"
 CATCH_ALL = "*"
 
-_STRONG = "\x00"
-_DATE = re.compile(r"^[A-Z][a-z]+ \d{1,2}, \d{4}$")
 _POINTS = re.compile(r"^(?P<rule>.+?):\s*(?P<points>\d+) points?$")
 _GROUP = re.compile(r"^(?:Nomination|Win) in the following categories$")
 _ANY = re.compile(r"\bany\b", re.IGNORECASE)
@@ -41,29 +41,29 @@ class CalendarEvent:
 
 
 class _ParagraphParser(HTMLParser):
-    """Text lines of the <p> elements after the calendar marker, up to the next <h2>.
-    Text inside <strong> is prefixed with _STRONG."""
+    """`(starts_bold, text)` for each line of the <p> elements after the calendar marker,
+    up to the next <h2>."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self.lines: list[str] = []
-        self.started = False
-        self._done = False
+        self.lines: list[tuple[bool, str]] = []
+        self.phase: Literal["before", "in", "after"] = "before"
         self._in_p = False
         self._in_strong = False
         self._line: list[str] = []
+        self._bold_start: bool | None = None
 
     def _flush(self) -> None:
-        text = " ".join("".join(self._line).replace("﻿", "").split())
-        if text.strip(_STRONG):
-            self.lines.append(text)
-        self._line = []
+        text = " ".join("".join(self._line).replace("\ufeff", "").split())
+        if text:
+            self.lines.append((bool(self._bold_start), text))
+        self._line, self._bold_start = [], None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if self._done:
+        if self.phase == "after":
             return
-        if tag == "h2" and self.started:
-            self._done = True
+        if tag == "h2" and self.phase == "in":
+            self.phase = "after"
         elif tag == "p":
             self._in_p = True
         elif tag == "br" and self._in_p:
@@ -76,15 +76,18 @@ class _ParagraphParser(HTMLParser):
             self._in_strong = False
         elif tag == "p" and self._in_p:
             self._in_p = False
-            if self.started and not self._done:
+            if self.phase == "in":
                 self._flush()
-            elif CALENDAR_MARKER in "".join(self._line):
-                self.started = True
-            self._line = []
+            elif self.phase == "before" and CALENDAR_MARKER in "".join(self._line):
+                self.phase = "in"
+            self._line, self._bold_start = [], None
 
     def handle_data(self, data: str) -> None:
-        if self._in_p and not self._done:
-            self._line.append(_STRONG + data if self._in_strong and data.strip() else data)
+        if not self._in_p or self.phase == "after":
+            return
+        if self._bold_start is None and data.replace("\ufeff", "").strip():
+            self._bold_start = self._in_strong
+        self._line.append(data)
 
 
 def _identity(title: str) -> tuple[str, Kind]:
@@ -108,7 +111,7 @@ def _rule_label(rule: str) -> str:
 def parse_calendar(html: str) -> list[CalendarEvent]:
     parser = _ParagraphParser()
     parser.feed(html)
-    if not parser.started:
+    if parser.phase == "before":
         raise CalendarFormatError("awards calendar not found")
 
     events: list[CalendarEvent] = []
@@ -126,16 +129,15 @@ def parse_calendar(html: str) -> list[CalendarEvent]:
         cats = tuple(CalendarCategory(label, pts) for label, pts in categories.items())
         events.append(CalendarEvent(name, kind, announced, cats))
 
-    for raw in parser.lines:
-        line = raw.replace(_STRONG, "").strip()
-        if raw.startswith(_STRONG) and not line.startswith("➼"):
+    for bold, line in parser.lines:
+        if bold and not line.startswith("➼"):
             finish()
             title = line
             announced, categories, group_points = None, {}, None
         elif title is None or line == "—" or line.startswith("("):
             continue
-        elif _DATE.match(line):
-            announced = datetime.strptime(line, "%B %d, %Y").date()
+        elif (on := parse_long_date(line)) is not None:
+            announced = on
         elif line.startswith("➼"):
             if group_points is None:
                 raise CalendarFormatError(f"category {line!r} outside a points group in {title!r}")
