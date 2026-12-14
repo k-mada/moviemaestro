@@ -1,0 +1,35 @@
+{| class="wikitable" style="width=100%"
+|-
+| valign="top" style="width=50%"| {{Award category|#F9EFAA|[[Golden Globe Award for Best Motion Picture – Drama|Best Motion Picture – Drama]]}}
+* ''[[All of a Sudden (2026 film)|All of a Sudden]]''
+* ''[[Club Kid (film)|Club Kid]]''
+* ''[[Fjord (film)|Fjord]]''
+* ''[[La bola negra]]''
+* ''[[The Odyssey (2026 film)|The Odyssey]]''
+* ''[[Possible Love]]''
+| valign="top" style="width=50%"| {{Award category|#F9EFAA|[[Golden Globe Award for Best Motion Picture – Musical or Comedy|Best Motion Picture – Musical or Comedy]]}}
+* ''[[The Debut (2026 film)|The Debut]]''
+* ''[[I Play Rocky]]''
+* ''[[The Invite]]''
+* ''[[Obsession (2025 film)|Obsession]]''
+* ''[[Project Hail Mary (film)|Project Hail Mary]]''
+* ''[[Wild Horse Nine]]''
+|-
+| valign="top" style="width=50%"| {{Award category|#F9EFAA|[[Golden Globe Award for Best Animated Feature Film|Best Motion Picture – Animated]]}}
+* ''[[Coyote vs. Acme]]''
+* ''[[Iron Boy (film)|Iron Boy]]''
+* ''[[Ray Gunn]]''
+* ''[[Tangles]]''
+* ''[[Toy Story 5]]''
+* ''[[Wildwood (film)|Wildwood]]''
+
+| valign="top" style="width=50%"| {{Award category|#F9EFAA|[[Golden Globe Award for Best Motion Picture – Non-English Language|Best Motion Picture – Non-English Language]]}}
+* ''[[All of a Sudden (2026 film)|All of a Sudden]]'' ([[Japan]])
+* ''[[Fatherland (2026 film)|Fatherland]]'' ([[Poland]])
+* ''[[Fjord (film)|Fjord]]'' ([[Romania]])
+* ''[[La bola negra]]'' ([[Spain]])
+* ''[[Minotaur (2026 film)|Minotaur]]'' ([[France]])
+* ''[[Possible Love]]'' ([[South Korea]])
+
+|-
+|}

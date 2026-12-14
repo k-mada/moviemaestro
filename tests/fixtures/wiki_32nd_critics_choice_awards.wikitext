@@ -1,0 +1,41 @@
+{| class="wikitable"
+|-
+| valign="top" width="50%"|
+{{Award category|#EEDD82|[[Critics' Choice Movie Award for Best Picture|Best Picture]]}}
+* ''[[Dune: Part Three]]''
+* ''[[Elsinore (film)|Elsinore]]''
+* ''[[I Play Rocky]]''
+* ''[[The Invite]]''
+* ''[[La Bola Negra]]''
+* ''[[The Odyssey (2026 film)|The Odyssey]]''
+* ''[[Possible Love]]''
+* ''[[Project Hail Mary (film)|Project Hail Mary]]''{{efn|Won [[Critics' Choice Super Award for Best Science Fiction/Fantasy Movie|Best Science Fiction/Fantasy Movie]] at the 6th Critics' Choice Super Awards.}}
+* ''[[Wild Horse Nine]]''
+* ''[[You Can See Everything]]''{{efn|Won [[Critics Choice Documentary Award for Best Documentary Feature|Best Documentary Feature]] at the 11th Critics' Choice Documentary Awards.}}
+| valign="top" width="50%"|
+{{Award category|#EEDD82|[[Critics' Choice Movie Award for Best Director|Best Director]]}}
+* [[Javier Calvo (actor)|Javier Calvo]] and [[Javier Ambrossi]] – ''[[La bola negra]]''
+* [[Nathan Fielder]] and [[Lance Oppenheim]] – ''[[You Can See Everything]]''{{efn|Won [[Critics Choice Documentary Award for Best Director|Best Director]] at the 11th Critics' Choice Documentary Awards.}}
+* [[Martin McDonagh]] – ''[[Wild Horse Nine]]''
+* [[Christopher Nolan]] – ''[[The Odyssey (2026 film)|The Odyssey]]''
+* [[Denis Villeneuve]] – ''[[Dune: Part Three]]''
+* [[Olivia Wilde]] – ''[[The Invite]]''
+|-
+| valign="top" width="50%"|
+{{Award category|#EEDD82|[[Critics' Choice Movie Award for Best Actor|Best Actor]]}}
+* [[Matt Damon]] – ''[[The Odyssey (2026 film)|The Odyssey]]'' as [[Odysseus]]
+* [[Ryan Gosling]] – ''[[Project Hail Mary (film)|Project Hail Mary]]'' as Dr. Ryland Grace{{efn|Won [[Critics' Choice Super Award for Best Actor in a Science Fiction/Fantasy Movie|Best Actor in a Science Fiction/Fantasy Movie]] at the 6th Critics' Choice Super Awards.}}
+* [[Anthony Ippolito]] – ''[[I Play Rocky]]'' as [[Sylvester Stallone]] / [[Rocky Balboa]]
+* [[John Malkovich]] – ''[[Wild Horse Nine]]'' as Chris Carlisle
+* [[Andrew Scott (actor)|Andrew Scott]] – ''[[Elsinore (film)|Elsinore]]'' as [[Ian Charleson]]
+* [[John Turturro]] – ''[[The Only Living Pickpocket in New York]]'' as Harry Lehman
+| valign="top" width="50%"|
+{{Award category|#EEDD82|[[Critics' Choice Movie Award for Best Actress|Best Actress]]}}
+* [[Emily Blunt]] – ''[[Disclosure Day]]'' as Margaret Fairchild
+* [[Sandra Hüller]] – ''[[Rose (2026 film)|Rose]]'' as Rose
+* [[Jeon Do-yeon]] – ''[[Possible Love]]'' as Ahn Mi-ok
+* [[Julianne Moore]] – ''[[The Debut (2026 film)|The Debut]]'' as Mona Friedman
+* [[Inde Navarrette]] – ''[[Obsession (2025 film)|Obsession]]'' as Nikki Freeman{{efn|Won [[Critics' Choice Super Award for Best Actress in a Horror Movie|Best Actress in a Horror Movie]] at the 6th Critics' Choice Super Awards.}}
+* [[Olivia Wilde]] – ''[[The Invite]]'' as Angela
+|-
+|}
