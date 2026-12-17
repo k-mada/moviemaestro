@@ -1,0 +1,18 @@
+{| class="wikitable"
+|-
+! style="width:50%"| [[Independent Spirit Award for Best Film|Best Feature]]
+! style="width:50%"| [[Independent Spirit Award for Best Director|Best Director]]
+|-
+| valign="top"|
+* ''[[Club Kid (film)|Club Kid]]'' – Michael Bloom, [[Alex Coco]], Galen Core, [[Ryan Heller]]
+* ''[[The Invite]]'' – [[Ben Browning (producer)|Ben Browning]], [[Megan Ellison]], [[David Permut]]
+* ''[[Josephine (2026 film)|Josephine]]'' – Josh Beirne-Golden, [[Gemma Chan]], [[Beth de Araújo]], David Kaplan, [[Josh Peters (producer)|Josh Peters]], Jordan Rapaport, Mark H. Rapaport, Robina Riccitiello, Marina Stabile, [[Channing Tatum]], Crystine Zhang
+* ''[[Queen at Sea]]'' – Tristan Goligher, [[Lance Hammer]]
+* ''[[Your Mother Your Mother Your Mother]]'' – [[Babak Anvari]], [[Bassam Tariq]], Lucan Toh
+| valign="top"|
+* [[Beth de Araújo]] – ''[[Josephine (2026 film)|Josephine]]''
+* [[Lance Hammer]] – ''[[Queen at Sea]]''
+* [[Jane Schoenbrun]] – ''[[Teenage Sex and Death at Camp Miasma]]''
+* [[Bassam Tariq]] – ''[[Your Mother Your Mother Your Mother]]''
+* [[Olivia Wilde]] – ''[[The Invite]]''
+|}

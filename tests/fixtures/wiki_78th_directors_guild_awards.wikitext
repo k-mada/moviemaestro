@@ -1,0 +1,19 @@
+{| class=wikitable style="width="100%"
+! colspan="2" style="background:#abcdef;"| [[Directors Guild of America Award for Outstanding Directing – Feature Film|Feature Film]]
+|-
+|
+'''[[Paul Thomas Anderson]] – ''[[One Battle After Another]]'''''
+* [[Ryan Coogler]] – ''[[Sinners (2025 film)|Sinners]]''
+* [[Guillermo del Toro]] – ''[[Frankenstein (2025 film)|Frankenstein]]''
+* [[Josh Safdie]] – ''[[Marty Supreme]]''
+* [[Chloé Zhao]] – ''[[Hamnet (film)|Hamnet]]''
+|-
+! colspan="2" style="background:#abcdef;"| [[Directors Guild of America Award for Outstanding Directing – Documentaries|Documentary Film]]
+|-
+| colspan="2" style="vertical-align:top;"|
+'''[[Mstyslav Chernov]] – ''[[2000 Meters to Andriivka]]'''''
+* [[Geeta Gandbhir]] – ''[[The Perfect Neighbor]]''
+* Sara Khaki and Mohammadreza Eyni – ''[[Cutting Through Rocks]]''
+* [[Elizabeth Lo]] – ''[[Mistress Dispeller]]''
+* [[Laura Poitras]] and Mark Obenhaus – ''[[Cover-Up (2025 film)|Cover-Up]]''
+|}
