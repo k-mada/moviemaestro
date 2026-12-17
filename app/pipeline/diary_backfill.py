@@ -2,7 +2,9 @@
 
 For each Discord member (or the --user list) it syncs one diary year into
 user_diary_entries, then scrapes every film the diary references that has no
-Films row, then fills Films.release_year from the diary where it is NULL.
+Films row, then fills Films.release_year from the diary where it is NULL,
+then runs bpdiscord's `yarn enrich:films` for the year so every logged film has
+its TMDB details. The bpdiscord checkout is $BPDISCORD_DIR, else ../bpdiscord.
 
 Run it from a residential IP: Letterboxd blocks Railway for diary HTML. A
 Letterboxd block stops the run (it is IP-wide); per-member failures are
@@ -14,9 +16,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 
 from letterboxdpy.core.exceptions import ResourceNotFoundError
 from supabase import Client
@@ -139,11 +144,37 @@ async def run(
     return report
 
 
+def bpdiscord_dir() -> Path:
+    configured = os.environ.get("BPDISCORD_DIR")
+    if configured:
+        return Path(configured).expanduser()
+    return Path(__file__).resolve().parents[3] / "bpdiscord"
+
+
+def enrich_films(year: int, checkout: Path) -> bool:
+    """Run bpdiscord's TMDB enrichment for the year's diary films. True on success."""
+    if not (checkout / "package.json").is_file():
+        log.error("Cannot enrich films: no bpdiscord checkout at %s (set BPDISCORD_DIR).", checkout)
+        return False
+    log.info("\nEnriching %d diary films from TMDB (bpdiscord at %s)", year, checkout)
+    try:
+        result = subprocess.run(
+            ["yarn", "enrich:films", "--year", str(year), "--yes"], cwd=checkout, check=False
+        )
+    except OSError as e:
+        log.error("Cannot enrich films: %s", e)
+        return False
+    return result.returncode == 0
+
+
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--year", type=int, default=datetime.now(timezone.utc).year)
     parser.add_argument("--user", action="append", dest="users", help="repeatable; default: every Discord member")
     parser.add_argument("--dry-run", action="store_true", help="scrape and report, write nothing")
+    parser.add_argument(
+        "--no-enrich", dest="enrich", action="store_false", help="skip bpdiscord's yarn enrich:films"
+    )
     return parser.parse_args(argv)
 
 
@@ -170,6 +201,8 @@ def main(argv: list[str] | None = None) -> int:
     for failure in report.film_failures:
         log.info("  %s", failure)
     ok = not report.blocked and "failed" not in statuses and not report.film_failures
+    if not args.dry_run and args.enrich:
+        ok = enrich_films(args.year, bpdiscord_dir()) and ok
     return 0 if ok else 1
 
 

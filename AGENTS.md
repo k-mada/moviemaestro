@@ -60,11 +60,12 @@ cp -rf source dest          # NOT: cp -r source dest
 
 ## Diary backfill (local only)
 
-`uv run python -m app.pipeline.diary_backfill --year 2026 [--user NAME ...] [--dry-run]` feeds bpdiscord's Wrapped page. Letterboxd blocks Railway's IP for diary HTML, so it runs from a residential machine with the service-role `.env`; there is no endpoint.
+`uv run python -m app.pipeline.diary_backfill --year 2026 [--user NAME ...] [--dry-run] [--no-enrich]` feeds bpdiscord's Wrapped page. Letterboxd blocks Railway's IP for diary HTML, so it runs from a residential machine with the service-role `.env`; there is no endpoint.
 
 - Members: `Users` with `is_discord = true` (or the `--user` list). One page of 50 per `letterboxd_throttle.call`; a block stops the whole run, any other scrape error records the member as `failed` and moves on.
 - `app/pipeline/user_diary.py` upserts `user_diary_entries` on `viewing_id` (date, rating as logged or NULL, rewatch, review flag) and writes one `user_diary_syncs` row per member and year. Only a `complete` scrape deletes that year's stored entries missing from Letterboxd; an empty scrape over stored entries is `suspect_empty` and deletes nothing.
 - Then every slug from `get_missing_films` (which includes diary slugs) is scraped into `Films` (404 tombstones as in the refresh), and `Films.release_year` is filled from the diary's release year only where it is NULL.
+- Last, unless `--dry-run` or `--no-enrich`, it runs bpdiscord's `yarn enrich:films --year Y --yes` in the bpdiscord checkout (`$BPDISCORD_DIR`, default `../bpdiscord`), so every logged film gets its TMDB details. The TMDB writes stay in bpdiscord, the one writer of the `ag_*` tables. A missing checkout or a failed enrich fails the run.
 - Exit code 1 when a member failed, a film failed, or the run was blocked. Re-running is safe.
 
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:ca08a54f -->
