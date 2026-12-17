@@ -10,6 +10,7 @@ Supported per-table operations:
   .table(name).select("id").eq(...).neq(...).limit(1).execute()
   .table(name).select("col").is_("col", "null").order("col").limit(n).execute()
   .table(name).select("col").gt("col", "x").execute()
+  .table(name).select("col").gte(...).lt(...).in_("col", [...]).execute()
   .table(name).update(payload).eq("id", uuid).execute()
   .table(name).update(payload).eq(...).is_("col", "null").execute()
   .table(name).upsert(rows).execute()  # ignores on_conflict; PK-equivalent dedupe
@@ -216,7 +217,7 @@ class FakeSupabase:
 @dataclass
 class _Filter:
     col: str
-    op: str  # "eq" | "neq" | "gt" | "is_null" | "is_not_null"
+    op: str  # "eq" | "neq" | "gt" | "gte" | "lt" | "in" | "is_null" | "is_not_null"
     val: Any
 
     def matches(self, row: dict) -> bool:
@@ -229,6 +230,13 @@ class _Filter:
             # is None never match (matches Postgres' NULL > x → NULL → false).
             v = row.get(self.col)
             return v is not None and v > self.val
+        if self.op in ("gte", "lt"):
+            v = row.get(self.col)
+            if v is None:
+                return False
+            return v >= self.val if self.op == "gte" else v < self.val
+        if self.op == "in":
+            return row.get(self.col) in self.val
         if self.op == "is_null":
             return row.get(self.col) is None
         if self.op == "is_not_null":
@@ -294,6 +302,18 @@ class _Table:
 
     def gt(self, col: str, val: Any) -> "_Table":
         self._filters.append(_Filter(col, "gt", val))
+        return self
+
+    def gte(self, col: str, val: Any) -> "_Table":
+        self._filters.append(_Filter(col, "gte", val))
+        return self
+
+    def lt(self, col: str, val: Any) -> "_Table":
+        self._filters.append(_Filter(col, "lt", val))
+        return self
+
+    def in_(self, col: str, values: list) -> "_Table":
+        self._filters.append(_Filter(col, "in", list(values)))
         return self
 
     def is_(self, col: str, val: str) -> "_Table":
