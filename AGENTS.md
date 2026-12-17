@@ -58,6 +58,15 @@ cp -rf source dest          # NOT: cp -r source dest
 - Writes: raw gzip to `mflv-raw` at `bom/<kind>/<page_key>/<hash>.html.gz`, the `mflv_bom_pages` row, then `mflv_bom_releases` (daily rows set `release_start = date - days + 1`) and `mflv_box_office` (`To Date` per release per day), or `mflv_box_office_weekends` (the first row, keyed on the Sunday). A weekend whose No. 1 release is not in `mflv_bom_releases` yet stores nothing and adds a job error; the next run retries it.
 - Cancellation is checked before each page.
 
+## Diary backfill (local only)
+
+`uv run python -m app.pipeline.diary_backfill --year 2026 [--user NAME ...] [--dry-run]` feeds bpdiscord's Wrapped page. Letterboxd blocks Railway's IP for diary HTML, so it runs from a residential machine with the service-role `.env`; there is no endpoint.
+
+- Members: `Users` with `is_discord = true` (or the `--user` list). One page of 50 per `letterboxd_throttle.call`; a block stops the whole run, any other scrape error records the member as `failed` and moves on.
+- `app/pipeline/user_diary.py` upserts `user_diary_entries` on `viewing_id` (date, rating as logged or NULL, rewatch, review flag) and writes one `user_diary_syncs` row per member and year. Only a `complete` scrape deletes that year's stored entries missing from Letterboxd; an empty scrape over stored entries is `suspect_empty` and deletes nothing.
+- Then every slug from `get_missing_films` (which includes diary slugs) is scraped into `Films` (404 tombstones as in the refresh), and `Films.release_year` is filled from the diary's release year only where it is NULL.
+- Exit code 1 when a member failed, a film failed, or the run was blocked. Re-running is safe.
+
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:ca08a54f -->
 ## Beads Issue Tracker
 
