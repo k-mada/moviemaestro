@@ -7,6 +7,8 @@ classification and the release-year fill.
 
 from __future__ import annotations
 
+import subprocess
+
 import pytest
 from letterboxdpy.core.exceptions import AccessDeniedError, PrivateRouteError
 
@@ -283,3 +285,48 @@ class TestBackfill:
         assert scraped == ["new-film"]
         assert years == {"no-year": 1999, "has-year": 2000, "new-film": 2026}
         assert report.years_filled == 2
+
+
+class TestEnrichAfterBackfill:
+    @pytest.fixture
+    def ran(self, monkeypatch, tmp_path):
+        """Stub the scrape; record each `yarn enrich:films` call and answer with `returncode`."""
+        async def fake_run(supabase, year, *, users=None, dry_run=False):
+            return diary_backfill.BackfillReport(members={"member": "complete"})
+
+        calls: list[tuple[list[str], object]] = []
+        state = {"returncode": 0}
+
+        def fake_subprocess_run(cmd, cwd, check):
+            calls.append((cmd, cwd))
+            return subprocess.CompletedProcess(cmd, state["returncode"])
+
+        (tmp_path / "package.json").write_text("{}")
+        monkeypatch.setenv("BPDISCORD_DIR", str(tmp_path))
+        monkeypatch.setattr(diary_backfill, "run", fake_run)
+        monkeypatch.setattr("app.db.get_supabase", lambda: None)
+        monkeypatch.setattr(diary_backfill.subprocess, "run", fake_subprocess_run)
+        return calls, state, tmp_path
+
+    def test_runs_enrich_for_the_same_year_without_prompting(self, ran):
+        calls, _, checkout = ran
+        assert diary_backfill.main(["--year", "2026"]) == 0
+        assert calls == [(["yarn", "enrich:films", "--year", "2026", "--yes"], checkout)]
+
+    def test_a_failed_enrich_fails_the_run(self, ran):
+        calls, state, _ = ran
+        state["returncode"] = 1
+        assert diary_backfill.main(["--year", "2026"]) == 1
+        assert len(calls) == 1
+
+    @pytest.mark.parametrize("flag", ["--dry-run", "--no-enrich"])
+    def test_skips_enrich(self, ran, flag):
+        calls, _, _ = ran
+        assert diary_backfill.main(["--year", "2026", flag]) == 0
+        assert calls == []
+
+    def test_fails_loudly_without_a_bpdiscord_checkout(self, ran, monkeypatch, tmp_path):
+        calls, _, _ = ran
+        monkeypatch.setenv("BPDISCORD_DIR", str(tmp_path / "missing"))
+        assert diary_backfill.main(["--year", "2026"]) == 1
+        assert calls == []
