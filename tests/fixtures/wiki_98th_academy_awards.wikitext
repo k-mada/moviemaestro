@@ -1,0 +1,33 @@
+{| class="wikitable defaulttop" role="presentation"
+| style="width:50%;"| {{Award category|#F9EFAA|[[Academy Award for Best Picture|Best Picture]]}}
+* '''''[[One Battle After Another]]'' – [[Adam Somner]] <small>([[List of posthumous Academy Award winners and nominees|{{abbr|posth.|posthumously}}]])</small>, [[Sara Murphy (film producer)|Sara Murphy]], and [[Paul Thomas Anderson]], producers ‡'''
+** ''[[Bugonia (film)|Bugonia]]'' – [[Ed Guiney]], [[Andrew Lowe (producer)|Andrew Lowe]], [[Yorgos Lanthimos]], [[Emma Stone]], and [[Lars Knudsen (producer)|Lars Knudsen]], producers
+** ''[[F1 (film)|F1]]'' – [[Chad Oman]], [[Brad Pitt]], [[Dede Gardner]], [[Jeremy Kleiner]], [[Joseph Kosinski]], and [[Jerry Bruckheimer]], producers
+** ''[[Frankenstein (2025 film)|Frankenstein]]'' – [[Guillermo del Toro]], [[J. Miles Dale]], and [[Scott Stuber]], producers
+** ''[[Hamnet (film)|Hamnet]]'' – [[Liza Marshall]], [[Pippa Harris]], [[Nicolas Gonda]], [[Steven Spielberg]], and [[Sam Mendes]], producers 	
+** ''[[Marty Supreme]]'' – [[Eli Bush]], [[Ronald Bronstein]], [[Josh Safdie]], [[Anthony Katagas]], and [[Timothée Chalamet]], producers
+** ''[[The Secret Agent (2025 film)|The Secret Agent]]'' – [[Emilie Lesclaux]], producer
+** ''[[Sentimental Value]]'' – [[Maria Ekerhovd]] and [[Andrea Berentsen Ottmar]], producers
+** ''[[Sinners (2025 film)|Sinners]]'' – [[Zinzi Coogler]], [[Sev Ohanian]], and [[Ryan Coogler]], producers
+** ''[[Train Dreams (film)|Train Dreams]]'' – [[McMahon family|Marissa McMahon]], [[Teddy Schwarzman]], [[Will Janowitz]], [[Ashley Schlaifer]], and [[Michael Heimler]], producers
+| style="width:50%;"| {{Award category|#F9EFAA|[[Academy Award for Best Director|Best Directing]]}}
+* '''[[Paul Thomas Anderson]] – ''[[One Battle After Another]]'' ‡'''
+** [[Chloé Zhao]] – ''[[Hamnet (film)|Hamnet]]''
+** [[Josh Safdie]] – ''[[Marty Supreme]]''
+** [[Joachim Trier]] – ''[[Sentimental Value]]''
+** [[Ryan Coogler]] – ''[[Sinners (2025 film)|Sinners]]''
+|-
+| {{Award category|#F9EFAA|[[Academy Award for Best Actor|Best Actor in a Leading Role]]}}
+* '''[[Michael B. Jordan]] – ''[[Sinners (2025 film)|Sinners]]'' as Elijah "Smoke" Moore / Elias "Stack" Moore ‡'''
+** [[Timothée Chalamet]] – ''[[Marty Supreme]]'' as Marty Mauser
+** [[Leonardo DiCaprio]] – ''[[One Battle After Another]]'' as Bob Ferguson
+** [[Ethan Hawke]] – ''[[Blue Moon (2025 film)|Blue Moon]]'' as [[Lorenz Hart]]
+** [[Wagner Moura]] – ''[[The Secret Agent (2025 film)|The Secret Agent]]'' as Armando Solimões / Marcelo Alves / Fernando Solimões
+| {{Award category|#F9EFAA|[[Academy Award for Best Actress|Best Actress in a Leading Role]]}}
+* '''[[Jessie Buckley]] – ''[[Hamnet (film)|Hamnet]]'' as [[Anne Hathaway (wife of Shakespeare)|Agnes Shakespeare]] ‡'''
+** [[Rose Byrne]] – ''[[If I Had Legs I'd Kick You]]'' as Linda
+** [[Kate Hudson]] – ''[[Song Sung Blue (2025 film)|Song Sung Blue]]'' as [[Claire Sardina]]
+** [[Renate Reinsve]] – ''[[Sentimental Value]]'' as Nora Borg
+** [[Emma Stone]] – ''[[Bugonia (film)|Bugonia]]'' as Michelle Fuller
+|-
+|}
