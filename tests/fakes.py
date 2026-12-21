@@ -37,7 +37,13 @@ from uuid import UUID
 # Mirrors the RPC's identity guard: only a real, non-zero TMDB movie/tv id.
 _TMDB_ID = re.compile(r"/(movie|tv)/[1-9][0-9]*/?$")
 
-_BIGSERIAL_TABLES = {"mflv_snapshots", "mflv_players", "mflv_bom_pages"}
+_BIGSERIAL_TABLES = {
+    "mflv_snapshots",
+    "mflv_players",
+    "mflv_bom_pages",
+    "mflv_award_events",
+    "mflv_award_results",
+}
 
 
 @dataclass
@@ -390,7 +396,11 @@ class _Table:
                         idx = i
                         break
                 if idx is None:
-                    rows.append(dict(new_row))
+                    row = dict(new_row)
+                    if self.name in _BIGSERIAL_TABLES and "id" not in row:
+                        row["id"] = self.sb._last_ids[self.name] + 1
+                        self.sb._last_ids[self.name] = row["id"]
+                    rows.append(row)
                 elif not self._ignore_duplicates:
                     rows[idx].update(new_row)
             self.sb.writes.append({
