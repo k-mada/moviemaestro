@@ -58,6 +58,15 @@ cp -rf source dest          # NOT: cp -r source dest
 - Writes: raw gzip to `mflv-raw` at `bom/<kind>/<page_key>/<hash>.html.gz`, the `mflv_bom_pages` row, then `mflv_bom_releases` (daily rows set `release_start = date - days + 1`) and `mflv_box_office` (`To Date` per release per day), or `mflv_box_office_weekends` (the first row, keyed on the Sunday). A weekend whose No. 1 release is not in `mflv_bom_releases` yet stores nothing and adds a job error; the next run retries it.
 - Cancellation is checked before each page.
 
+## MFL awards
+
+`POST /mfl/awards` (same auth and body) runs `app/mfl/awards_job.run`, phase `awards`, counters `events` / `categories` (parsed from the hub) / `drift` / `fetched` / `unchanged` / `rows`. It writes events and results only; bpdiscord matches categories and films and derives points per request.
+
+- Calendar: `parse_calendar` on the hub page. An event not in `mflv_award_events` for `MFL_SEASON` is inserted with its categories and `wiki_page` from `WIKI_PAGES`. A stored event is **never updated**: Studio owns it. A changed date or points, or a new category, counts in `drift` and writes one log line per event (not a job error, so a deliberate Studio fix does not fail every run). Events match on `(name, kind)`, so renaming one in Studio makes the next run insert the hub's name again. If the categories insert fails, the new event row is deleted. A calendar failure adds a `calendar` error and the results step still runs.
+- Results: events with a `wiki_page`, announced by today (ET), and either within 14 days or with no `wikipedia` rows yet, least recently fetched first. One parse-API call per page per run (nominations and winners share a page); 1 s between calls; UA `moviemaestro/1.0 (+…)`; `maxlag=5`; `redirects=1`, so a moved page still parses.
+- A revision equal to `wiki_revid` writes nothing. No rows (a stub page, or a winners event with no bold rows yet) writes nothing and keeps `wiki_revid`, so the next run retries; 3+ days after `announced_on` it is also a job error. Otherwise: raw gzip to `mflv-raw` at `wikipedia/<event_id>/<revid>.wikitext.gz`, upsert the rows on the results unique key (every row for `nominations`, only `is_win` for `winners`), delete the event's `source='wikipedia'` rows no longer on the page, then set `wiki_revid` and `results_fetched_at`. A failed write keeps the previous rows and `wiki_revid`, so the next run retries. `source='manual'` rows are never touched.
+- Any per-event failure adds a job error and the run continues. Cancellation is checked before each fetch.
+
 ## Diary backfill (local only)
 
 `uv run python -m app.pipeline.diary_backfill --year 2026 [--user NAME ...] [--dry-run] [--no-enrich]` feeds bpdiscord's Wrapped page. Letterboxd blocks Railway's IP for diary HTML, so it runs from a residential machine with the service-role `.env`; there is no endpoint.
