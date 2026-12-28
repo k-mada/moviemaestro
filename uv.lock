@@ -519,13 +519,17 @@ wheels = [
 
 [[package]]
 name = "letterboxdpy"
-version = "6.5.13"
-source = { git = "https://github.com/nmcassa/letterboxdpy.git?rev=v6.5.13#0e287495efeb081000575e063d09dfe2090545cb" }
+version = "6.11.0"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "beautifulsoup4" },
     { name = "curl-cffi" },
     { name = "fastfingertips" },
     { name = "lxml" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/bd/f7/5f1cc023f2102f899284713fefb10d104c29106feb01550f3c60304302ba/letterboxdpy-6.11.0.tar.gz", hash = "sha256:910bfbcb3a668e48ac3590063c77ed165ef9fe47ef58e7dd0d663686d3fce561", size = 81439, upload-time = "2026-12-26T22:32:48.871Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/02/87/477da451f81c7e573b5155d2323d78e0d4f22c84f83c39c75baebb9626aa/letterboxdpy-6.11.0-py3-none-any.whl", hash = "sha256:f23f5bb648b6e6e41defa40c948b26aae3538b75c7710914ea1987a8ba7e1a07", size = 101142, upload-time = "2026-12-26T22:32:47.715Z" },
 ]
 
 [[package]]
@@ -676,7 +680,7 @@ dev = [
 requires-dist = [
     { name = "fastapi", specifier = ">=0.110" },
     { name = "httpx", specifier = ">=0.27" },
-    { name = "letterboxdpy", git = "https://github.com/nmcassa/letterboxdpy.git?rev=v6.5.13" },
+    { name = "letterboxdpy", specifier = "==6.11.0" },
     { name = "numpy", specifier = ">=2" },
     { name = "pydantic-settings", specifier = ">=2.4" },
     { name = "supabase", specifier = ">=2.5" },
