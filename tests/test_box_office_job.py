@@ -45,6 +45,8 @@ async def _no_sleep(_: float) -> None:
 
 
 async def _run(sb: FakeSupabase, routes: dict[str, httpx.Response], today: date, sleep=_no_sleep):
+    # Each call is a fresh start, as bpdiscord inserts a new running row per run.
+    sb.set_refresh_job_status(JOB, "running", table="mflv_jobs")
     await box_office_job.run(sb, JOB, http=_client(routes), today=today, sleep=sleep)
 
 

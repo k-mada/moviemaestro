@@ -13,7 +13,7 @@ sync: ## Install/update deps into .venv from uv.lock
 
 .PHONY: run
 run: ## Start the API with autoreload on http://127.0.0.1:8000
-	uv run uvicorn app.main:app --reload
+	uv run uvicorn app.main:app --reload --timeout-graceful-shutdown 5
 
 .PHONY: test
 test: ## Run the test suite

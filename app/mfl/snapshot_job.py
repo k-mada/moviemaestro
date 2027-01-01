@@ -62,7 +62,7 @@ def _batches(items: Sequence[T]) -> Iterator[Sequence[T]]:
 
 
 def _raise_if_cancelled(state: JobState) -> None:
-    if state.is_cancelled():
+    if state.should_stop():
         raise JobCancelled()
 
 
@@ -406,6 +406,9 @@ async def run(
         state.complete()
     except JobCancelled:
         state.mark_cancelled()
+    except asyncio.CancelledError:
+        await state.fail_on_shutdown()
+        raise
     except FeedFetchError as exc:
         state.fail(str(exc))
     except FeedFormatError as exc:

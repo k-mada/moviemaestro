@@ -16,7 +16,7 @@ Uses [uv](https://docs.astral.sh/uv/) for env + dependency management (`brew ins
 
 ```bash
 cp .env.example .env      # fill in real values (first time only)
-uv run uvicorn app.main:app --reload   # syncs deps into .venv, then serves
+uv run uvicorn app.main:app --reload --timeout-graceful-shutdown 5   # syncs deps into .venv, then serves
 ```
 
 Serves on http://127.0.0.1:8000 (interactive docs at `/docs`). `uv run` creates
