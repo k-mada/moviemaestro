@@ -40,7 +40,7 @@ cp -rf source dest          # NOT: cp -r source dest
 
 - Jobs run as in-process tasks (`app/main.py` `_track`). On SIGTERM (redeploy, `uvicorn --reload` restart) uvicorn re-raises the signal after `serve()` returns, so asyncio never cancels leftover tasks. The lifespan shutdown cancels them instead, and each runner's `except asyncio.CancelledError` calls `state.fail_on_shutdown()` and re-raises. A new runner needs that clause.
 - A job stops once its row is not `running`: an admin cancel, or bpdiscord failing a row idle past its stale threshold (15 min refresh/user-scrape, 30 min mflv). Every `JobState` write is guarded on status, so a late worker cannot overwrite that row. A step that writes nothing for longer than the threshold gets its job failed.
-- uvicorn runs lifespan shutdown only after open requests finish, so the start command sets `--timeout-graceful-shutdown 5` (synchronous routes such as `/backfill-film-years` run for minutes). Railway sends SIGKILL `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` after SIGTERM, default 0: it must be at least 20 (5 s requests + 10 s `SHUTDOWN_GRACE_SECONDS` + margin) or none of this runs on Railway.
+- uvicorn runs lifespan shutdown only after open requests finish, so the start command sets `--timeout-graceful-shutdown 5` (synchronous routes such as `/backfill-film-years` run for minutes). Railway sends SIGKILL `drainingSeconds` (railway.json) after SIGTERM, default 0: it must stay at least 20 (5 s requests + 10 s `SHUTDOWN_GRACE_SECONDS` + margin) or none of this runs on Railway.
 - SIGKILL, OOM, a second SIGTERM (uvicorn then skips lifespan shutdown) or a shutdown that passes the grace leaves the row `running`; bpdiscord's stale check is the backstop.
 
 ## MFL Vulture snapshots
