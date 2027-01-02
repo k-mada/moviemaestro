@@ -28,6 +28,8 @@ log = logging.getLogger("moviemaestro.user_diary")
 # letterboxdpy warns on every page that runtimes were not fetched; we never want them.
 warnings.filterwarnings("ignore", message="Runtime data is missing", category=UserWarning)
 
+# Letterboxd launched in 2011; a diary year before that is a typo.
+FIRST_DIARY_YEAR = 2011
 PAGE_SIZE = 50
 # 100 pages is 5,000 diary entries in one year; past that the page loop is broken.
 MAX_PAGES = 100
@@ -178,9 +180,14 @@ async def sync_member_year(
         reason = "private profile" if isinstance(e, PrivateRouteError) else f"{type(e).__name__}: {e}"
         result = SyncResult(status="failed", error=reason)
         if not dry_run:
-            record_sync(supabase, lbusername, year, result)
+            await asyncio.to_thread(record_sync, supabase, lbusername, year, result)
         return result
+    return await asyncio.to_thread(_store, supabase, lbusername, year, scrape, dry_run)
 
+
+def _store(
+    supabase: Client, lbusername: str, year: int, scrape: DiaryScrape, dry_run: bool
+) -> SyncResult:
     existing = _existing_viewing_ids(supabase, lbusername, year)
     result = SyncResult(
         status="complete",

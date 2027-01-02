@@ -28,7 +28,6 @@ class TestFetchUsers:
         result = fetch_users(sb)
         assert sorted(result) == ["alice", "bob", "guest"]
 
-
     def test_empty_table_returns_empty_list(self, sb):
         assert fetch_users(sb) == []
 

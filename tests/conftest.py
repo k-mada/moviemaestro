@@ -21,10 +21,12 @@ def spawned_jobs(monkeypatch):
     """Captures job_ids that /start would have handed to orchestrator.run."""
     jobs: list[dict] = []
 
-    async def fake_run(supabase, job_id, *, table, lbusername=None, **kwargs):
+    async def fake_run(
+        supabase, job_id, *, table, lbusername=None, backfill_years=None, enrich=None
+    ):
         jobs.append(
             {"supabase": supabase, "job_id": job_id, "table": table, "lbusername": lbusername,
-             **kwargs}
+             "backfill_years": backfill_years, "enrich": enrich}
         )
 
     monkeypatch.setattr("app.main.orchestrator.run", fake_run)

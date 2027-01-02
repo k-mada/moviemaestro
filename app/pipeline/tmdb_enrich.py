@@ -7,7 +7,7 @@ progress and honor a cancel between batches.
 
 from __future__ import annotations
 
-from contextlib import AbstractAsyncContextManager, nullcontext
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
 import httpx
@@ -33,8 +33,8 @@ class EnrichBatch:
     remaining: int
 
 
-def open_client(http: httpx.AsyncClient | None) -> AbstractAsyncContextManager[httpx.AsyncClient]:
-    return nullcontext(http) if http is not None else httpx.AsyncClient()
+class EnrichError(Exception):
+    """One diary year's enrichment stopped: a failed or off-contract reply, or no progress."""
 
 
 async def post_enrich_batch(
@@ -64,3 +64,22 @@ async def post_enrich_batch(
         failures=[(int(f["tmdb_id"]), str(f["error"])) for f in body.get("failures") or []],
         remaining=int(body["remaining"]),
     )
+
+
+async def enrich_year(
+    http: httpx.AsyncClient, config: EnrichConfig, year: int
+) -> AsyncIterator[EnrichBatch]:
+    """Yields each batch for `year` until bpdiscord reports `done`. Failed ids go back
+    as skip_ids, so none is asked for twice."""
+    skip_ids: list[int] = []
+    while True:
+        try:
+            batch = await post_enrich_batch(http, config, year, skip_ids)
+        except (httpx.HTTPError, KeyError, TypeError, ValueError) as e:
+            raise EnrichError(f"{type(e).__name__}: {e}") from e
+        skip_ids.extend(tmdb_id for tmdb_id, _ in batch.failures)
+        yield batch
+        if batch.step == "done":
+            return
+        if batch.processed == 0 and not batch.failures:
+            raise EnrichError(f"no progress in step {batch.step}")

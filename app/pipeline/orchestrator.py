@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import aclosing
 from datetime import date, datetime, timezone
 from uuid import UUID
 
@@ -36,12 +37,13 @@ from supabase import Client
 
 from letterboxdpy.core.exceptions import ResourceNotFoundError
 
+from app.http import open_client
 from app.pipeline import letterboxd_throttle
 from app.pipeline.backfill_years import fill_release_years
 from app.pipeline.film_ratings import scrape_and_upsert_film, tombstone_film
 from app.pipeline.job_state import JobBlocked, JobCancelled, JobState
 from app.pipeline.missing import get_missing_film_slugs, get_missing_film_slugs_for_user
-from app.pipeline.tmdb_enrich import EnrichConfig, open_client, post_enrich_batch
+from app.pipeline.tmdb_enrich import EnrichConfig, EnrichError, enrich_year
 from app.pipeline.user_diary import default_diary_years, sync_or_record_failure
 from app.pipeline.user_films import scrape_and_upsert_user_films
 from app.pipeline.users import fetch_discord_members, fetch_users
@@ -208,41 +210,45 @@ async def _phase_tmdb_enrich(
         state.set_phase("tmdb_enrich", step="skipped")
         state.append_log("tmdb_enrich: skipped (BPDISCORD_URL not set)")
         return
-    state.set_phase(
-        "tmdb_enrich", year=None, step=None, processed=0, remaining=0, not_on_tmdb=0, failed=0
-    )
-    processed = not_on_tmdb = failed = 0
+    totals = {"processed": 0, "not_on_tmdb": 0, "failed": 0}
+    state.set_phase("tmdb_enrich", year=None, step=None, remaining=0, **totals)
     async with open_client(http) as client:
         for year in years:
-            skip_ids: list[int] = []
-            while True:
-                _check_cancel(state)
-                try:
-                    batch = await post_enrich_batch(client, enrich, year, skip_ids)
-                except (httpx.HTTPError, KeyError, TypeError, ValueError) as e:
-                    state.add_error("tmdb_enrich", f"year {year}", e)
-                    break
-                processed += batch.processed
-                not_on_tmdb += batch.not_on_tmdb
-                for tmdb_id, error in batch.failures:
-                    skip_ids.append(tmdb_id)
-                    state.add_error("tmdb_enrich", f"tmdb {tmdb_id}", error)
-                failed += len(batch.failures)
-                state.update_progress(
-                    "tmdb_enrich", year=year, step=batch.step, processed=processed,
-                    remaining=batch.remaining, not_on_tmdb=not_on_tmdb, failed=failed,
-                )
-                if batch.step == "done":
-                    break
-                if batch.processed == 0 and not batch.failures:
-                    state.add_error(
-                        "tmdb_enrich", f"year {year}", f"no progress in step {batch.step}"
-                    )
-                    break
+            try:
+                await _enrich_one_year(state, client, enrich, year, totals)
+            except EnrichError as e:
+                state.add_error("tmdb_enrich", f"year {year}", e)
     state.flush_progress()
     state.append_log(
-        f"tmdb_enrich complete: {processed} processed, {not_on_tmdb} not on TMDB, {failed} failed"
+        f"tmdb_enrich complete: {totals['processed']} processed, "
+        f"{totals['not_on_tmdb']} not on TMDB, {totals['failed']} failed"
     )
+
+
+async def _enrich_one_year(
+    state: JobState,
+    client: httpx.AsyncClient,
+    enrich: EnrichConfig,
+    year: int,
+    totals: dict[str, int],
+) -> None:
+    _check_cancel(state)
+    async with aclosing(enrich_year(client, enrich, year)) as batches:
+        async for batch in batches:
+            for tmdb_id, error in batch.failures:
+                state.add_error("tmdb_enrich", f"tmdb {tmdb_id}", error)
+            totals["processed"] += batch.processed
+            totals["not_on_tmdb"] += batch.not_on_tmdb
+            totals["failed"] += len(batch.failures)
+            state.update_progress(
+                "tmdb_enrich", year=year, step=batch.step, remaining=batch.remaining, **totals
+            )
+            _check_cancel(state)
+
+
+def _diary_years(today: date | None, backfill_years: list[int] | None) -> list[int]:
+    today = today or datetime.now(timezone.utc).date()
+    return sorted(set(default_diary_years(today)) | set(backfill_years or ()))
 
 
 async def run(
@@ -267,9 +273,7 @@ async def run(
             When None, the bulk behavior runs (all Users rows + all
             missing slugs) and adds the diary_sync and release_years phases.
         backfill_years: bulk only; diary years synced on top of the defaults.
-        today: fixes the date the default diary years come from (tests).
         enrich: bulk only; where to drive TMDB enrichment. None skips the phase.
-        http: client for the enrichment calls (tests); default a new AsyncClient.
     """
     state = JobState(supabase, job_id, table=table)
     log.info(
@@ -291,9 +295,9 @@ async def run(
 
         await _phase_user_scrape(state, supabase, lbusername)
         bulk = lbusername is None
+        years = _diary_years(today, backfill_years) if bulk else []
+        release_years: dict[str, int] = {}
         if bulk:
-            today = today or datetime.now(timezone.utc).date()
-            years = sorted(set(default_diary_years(today)) | set(backfill_years or ()))
             release_years = await _phase_diary_sync(state, supabase, years)
         slugs = await _phase_missing_films(state, supabase, lbusername)
         await _phase_film_ratings(state, supabase, slugs)

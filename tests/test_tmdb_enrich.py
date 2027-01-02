@@ -8,7 +8,13 @@ import json
 import httpx
 import pytest
 
-from app.pipeline.tmdb_enrich import EnrichBatch, EnrichConfig, post_enrich_batch
+from app.pipeline.tmdb_enrich import (
+    EnrichBatch,
+    EnrichConfig,
+    EnrichError,
+    enrich_year,
+    post_enrich_batch,
+)
 
 CONFIG = EnrichConfig(base_url="https://bp.example/", secret="s3cret")
 
@@ -51,3 +57,36 @@ async def test_unknown_step_raises():
     async with _client(lambda r: httpx.Response(200, json=reply)) as client:
         with pytest.raises(ValueError):
             await post_enrich_batch(client, CONFIG, 2026, [])
+
+
+def _scripted(replies: list[dict], bodies: list[dict]):
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json=replies.pop(0))
+    return handler
+
+
+def _reply(step, processed=0, failures=(), remaining=0):
+    return {"step": step, "processed": processed, "not_on_tmdb": 0,
+            "failures": [{"tmdb_id": i, "error": "x"} for i in failures], "remaining": remaining}
+
+
+async def test_enrich_year_skips_failed_ids_and_ends_on_done():
+    bodies: list[dict] = []
+    replies = [_reply("details", 24, failures=[42], remaining=1), _reply("dates", 2), _reply("done")]
+    async with _client(_scripted(replies, bodies)) as client:
+        steps = [b.step async for b in enrich_year(client, CONFIG, 2026)]
+    assert steps == ["details", "dates", "done"]
+    assert [b["skip_ids"] for b in bodies] == [[], [42], [42]]
+
+
+async def test_enrich_year_raises_when_a_batch_makes_no_progress():
+    async with _client(_scripted([_reply("details", 0, remaining=9)], [])) as client:
+        with pytest.raises(EnrichError, match="no progress"):
+            [b async for b in enrich_year(client, CONFIG, 2026)]
+
+
+async def test_enrich_year_wraps_http_errors():
+    async with _client(lambda r: httpx.Response(502)) as client:
+        with pytest.raises(EnrichError, match="502"):
+            [b async for b in enrich_year(client, CONFIG, 2026)]

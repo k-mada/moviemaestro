@@ -14,6 +14,7 @@ from app.db import get_supabase
 from app.mfl import box_office_job, snapshot_job
 from app.pipeline import backfill_years, orchestrator, user_rss
 from app.pipeline.tmdb_enrich import EnrichConfig
+from app.pipeline.user_diary import FIRST_DIARY_YEAR
 from app.settings import Settings, get_settings
 
 # In-process dedupe: a network retry of /start with the same job_id should not
@@ -69,10 +70,6 @@ def require_worker_secret(
             detail="invalid or missing bearer token",
             headers={"WWW-Authenticate": "Bearer"},
         )
-
-
-# Letterboxd launched in 2011; a diary year before that is a typo.
-FIRST_DIARY_YEAR = 2011
 
 
 class StartRequest(BaseModel):
@@ -148,7 +145,8 @@ async def _spawn(
     *,
     table: str,
     lbusername: str | None = None,
-    **bulk_options: Any,
+    backfill_years: list[int] | None = None,
+    enrich: EnrichConfig | None = None,
 ) -> StartResponse:
     """Idempotent fire-and-forget orchestrator spawn, shared between /start
     and /scrape-user. The orchestrator updates the job row as it runs; the
@@ -162,7 +160,12 @@ async def _spawn(
     return _track(
         job_id,
         orchestrator.run(
-            get_supabase(), job_id, table=table, lbusername=lbusername, **bulk_options
+            get_supabase(),
+            job_id,
+            table=table,
+            lbusername=lbusername,
+            backfill_years=backfill_years,
+            enrich=enrich,
         ),
     )
 

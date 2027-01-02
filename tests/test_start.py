@@ -92,7 +92,9 @@ class TestIdempotency:
 
         spawned: list[str] = []
 
-        async def never_done(supabase, job_id, *, table, lbusername=None, **_options):
+        async def never_done(
+            supabase, job_id, *, table, lbusername=None, backfill_years=None, enrich=None
+        ):
             spawned.append(str(job_id))
             await asyncio.sleep(60)
 

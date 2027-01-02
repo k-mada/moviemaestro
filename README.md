@@ -25,22 +25,16 @@ step. Shortcuts: `make run`, `make test`.
 
 ## Bulk refresh phases
 
-A `/start` job runs six phases in order: `user_scrape` (film grid for every
-`Users` row), `diary_sync` (each Discord member's diary for the current year,
-plus the previous year in January, plus any `backfill_years`), `missing_films`,
-`film_ratings`, `release_years` (fills NULL `Films.release_year` from the diary)
-and `tmdb_enrich`. `tmdb_enrich` calls bpdiscord's
-`POST /api/internal/enrich-films` in batches of 25; set `BPDISCORD_URL` to the
-bpdiscord server (for example `http://127.0.0.1:3001`), or the phase is skipped.
-Letterboxd blocks Railway's IP for diary HTML, so run bulk refreshes through a
-local worker.
+A `/start` job scrapes the film grid, syncs Discord members' diaries, fetches
+missing films, fills release years and drives bpdiscord's TMDB enrichment. Set
+`BPDISCORD_URL` (for example `http://127.0.0.1:3001`) or the enrichment phase is
+skipped. Diary HTML is blocked from Railway, so run bulk refreshes through a
+local worker. Details in `AGENTS.md`.
 
 ## Diary backfill CLI (local only)
 
-The bulk refresh covers regular diary syncs, and its `backfill_years` covers
-past years from the bpdiscord admin page. This CLI does the same diary work for
-runs without bpdiscord. Run it from a residential machine with the service-role
-`.env`.
+For diary syncs without bpdiscord. Run it from a residential machine with the
+service-role `.env`.
 
 ```bash
 uv run python -m app.pipeline.diary_backfill --year 2026
