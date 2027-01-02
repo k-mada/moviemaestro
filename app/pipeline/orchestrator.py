@@ -3,10 +3,13 @@
 Phases run sequentially:
   1. user_scrape   — for each user in Users, scrape rated
                      films via letterboxdpy, upsert UserFilms.
-  2. missing_films — call get_missing_films RPC, find films UserFilms references
-                     but Films doesn't have.
-  3. film_ratings  — for each missing slug, scrape Letterboxd average rating
+  2. diary_sync    — bulk only: sync each Discord member's diary for the
+                     default years plus any backfill years.
+  3. missing_films — call get_missing_films RPC, find films UserFilms or the
+                     diary references but Films doesn't have.
+  4. film_ratings  — for each missing slug, scrape Letterboxd average rating
                      + metadata via letterboxdpy.movie.Movie, upsert Films.
+  5. release_years — bulk only: fill NULL Films.release_year from the diary.
 
 Cancel handling: between every per-item operation we poll refresh_jobs.status.
 If status is 'cancelled', we exit cleanly within ~10s (per-item latency dominates).
@@ -23,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import date, datetime, timezone
 from uuid import UUID
 
 from supabase import Client
@@ -30,11 +34,13 @@ from supabase import Client
 from letterboxdpy.core.exceptions import ResourceNotFoundError
 
 from app.pipeline import letterboxd_throttle
+from app.pipeline.backfill_years import fill_release_years
 from app.pipeline.film_ratings import scrape_and_upsert_film, tombstone_film
 from app.pipeline.job_state import JobBlocked, JobCancelled, JobState
 from app.pipeline.missing import get_missing_film_slugs, get_missing_film_slugs_for_user
+from app.pipeline.user_diary import default_diary_years, sync_or_record_failure
 from app.pipeline.user_films import scrape_and_upsert_user_films
-from app.pipeline.users import fetch_users
+from app.pipeline.users import fetch_discord_members, fetch_users
 
 log = logging.getLogger("moviemaestro.orchestrator")
 
@@ -132,12 +138,70 @@ async def _phase_film_ratings(state: JobState, supabase: Client, slugs: list[str
     )
 
 
+async def _phase_diary_sync(
+    state: JobState, supabase: Client, years: list[int]
+) -> dict[str, int]:
+    """Returns film_slug -> release year as printed in the synced diaries."""
+    members = await asyncio.to_thread(fetch_discord_members, supabase)
+    pairs = [(m, y) for m in members for y in years]
+    state.set_phase(
+        "diary_sync", processed=0, total=len(pairs), current=None, entries=0, deleted=0, failed=0
+    )
+    state.append_log(f"diary_sync: {len(members)} members, years {years}")
+
+    release_years: dict[str, int] = {}
+    entries = deleted = failed = 0
+    for i, (lbu, year) in enumerate(pairs, start=1):
+        _check_cancel(state)
+        item = f"{lbu}/{year}"
+        state.update_progress("diary_sync", current=item)
+        try:
+            result = await sync_or_record_failure(supabase, lbu, year)
+        except Exception as e:
+            if letterboxd_throttle.is_block_error(e):
+                raise JobBlocked("diary_sync", e) from e
+            raise
+        entries += result.entry_count
+        deleted += result.deleted
+        release_years.update(result.release_years)
+        if result.status == "failed":
+            failed += 1
+        if result.status != "complete":
+            state.add_error("diary_sync", item, result.error or result.status)
+        state.update_progress(
+            "diary_sync", processed=i, entries=entries, deleted=deleted, failed=failed
+        )
+
+    state.flush_progress()
+    state.append_log(
+        f"diary_sync complete: {entries} entries, {deleted} removed, {failed} failed"
+    )
+    return release_years
+
+
+async def _phase_release_years(
+    state: JobState, supabase: Client, release_years: dict[str, int]
+) -> None:
+    state.set_phase("release_years", filled=0)
+    _check_cancel(state)
+    try:
+        filled = await asyncio.to_thread(fill_release_years, supabase, release_years)
+    except Exception as e:  # noqa: BLE001 — the Letterboxd data is already stored
+        state.add_error("release_years", "all", e)
+        filled = 0
+    state.update_progress("release_years", filled=filled)
+    state.flush_progress()
+    state.append_log(f"release_years complete: {filled} filled")
+
+
 async def run(
     supabase: Client,
     job_id: UUID,
     *,
     table: str,
     lbusername: str | None = None,
+    backfill_years: list[int] | None = None,
+    today: date | None = None,
 ) -> None:
     """Drive the refresh pipeline for one job. Designed to be spawned via
     asyncio.create_task() — never awaited from the request handler.
@@ -148,7 +212,9 @@ async def run(
         lbusername: when set, phase 1 scrapes only this user and phase 2
             scopes its missing-films query to that user's UserFilms rows.
             When None, the bulk behavior runs (all Users rows + all
-            missing slugs).
+            missing slugs) and adds the diary_sync and release_years phases.
+        backfill_years: bulk only; diary years synced on top of the defaults.
+        today: fixes the date the default diary years come from (tests).
     """
     state = JobState(supabase, job_id, table=table)
     log.info(
@@ -169,8 +235,15 @@ async def run(
             return
 
         await _phase_user_scrape(state, supabase, lbusername)
+        release_years: dict[str, int] | None = None
+        if lbusername is None:
+            today = today or datetime.now(timezone.utc).date()
+            years = sorted(set(default_diary_years(today)) | set(backfill_years or ()))
+            release_years = await _phase_diary_sync(state, supabase, years)
         slugs = await _phase_missing_films(state, supabase, lbusername)
         await _phase_film_ratings(state, supabase, slugs)
+        if release_years is not None:
+            await _phase_release_years(state, supabase, release_years)
 
         state.complete()
     except JobCancelled:

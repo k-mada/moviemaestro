@@ -261,14 +261,14 @@ class TestBackfill:
         sb.insert_users("zed")
         pages[("member", 1)] = _page(100, 1)
         pages[("zed", 1)] = _page(200, 1)
-        real_sync = diary_backfill.sync_member_year
+        real_sync = user_diary.sync_member_year
 
         async def flaky_sync(supabase, lbusername, year, *, dry_run=False):
             if lbusername == "member":
                 raise RuntimeError("PostgREST timeout")
             return await real_sync(supabase, lbusername, year, dry_run=dry_run)
 
-        monkeypatch.setattr(diary_backfill, "sync_member_year", flaky_sync)
+        monkeypatch.setattr(user_diary, "sync_member_year", flaky_sync)
 
         report = await diary_backfill.run(sb, 2026)
 

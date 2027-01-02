@@ -30,7 +30,7 @@ from app.pipeline import letterboxd_throttle
 from app.pipeline.backfill_years import fill_release_years
 from app.pipeline.film_ratings import scrape_and_upsert_film, tombstone_film
 from app.pipeline.missing import get_missing_film_slugs
-from app.pipeline.user_diary import SyncResult, record_sync, sync_member_year
+from app.pipeline.user_diary import sync_or_record_failure
 from app.pipeline.users import fetch_discord_members
 
 log = logging.getLogger("moviemaestro.diary_backfill")
@@ -62,24 +62,6 @@ async def _scrape_missing_films(supabase: Client, report: BackfillReport) -> Non
             report.film_failures.append(f"{slug}: {type(e).__name__}: {e}")
 
 
-async def _sync_or_record_failure(
-    supabase: Client, lbusername: str, year: int, dry_run: bool
-) -> SyncResult:
-    """A DB error on one member must not stop the rest; a block still does."""
-    try:
-        return await sync_member_year(supabase, lbusername, year, dry_run=dry_run)
-    except Exception as e:  # noqa: BLE001 — record + continue
-        if letterboxd_throttle.is_block_error(e):
-            raise
-        result = SyncResult(status="failed", error=f"{type(e).__name__}: {e}")
-        if not dry_run:
-            try:
-                await asyncio.to_thread(record_sync, supabase, lbusername, year, result)
-            except Exception:  # noqa: BLE001 — the failure is still in the report
-                log.exception("could not record the failed sync for %s", lbusername)
-        return result
-
-
 async def run(
     supabase: Client, year: int, *, users: list[str] | None = None, dry_run: bool = False
 ) -> BackfillReport:
@@ -88,7 +70,7 @@ async def run(
     release_years: dict[str, int] = {}
     try:
         for i, lbusername in enumerate(members, start=1):
-            result = await _sync_or_record_failure(supabase, lbusername, year, dry_run)
+            result = await sync_or_record_failure(supabase, lbusername, year, dry_run=dry_run)
             report.members[lbusername] = result.status
             report.entries += result.entry_count
             report.deleted += result.deleted
