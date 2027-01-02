@@ -8,6 +8,7 @@ classification and the release-year fill.
 from __future__ import annotations
 
 import subprocess
+from datetime import date
 
 import pytest
 from letterboxdpy.core.exceptions import AccessDeniedError, PrivateRouteError
@@ -226,6 +227,21 @@ class TestFailures:
         assert sb.tables["user_diary_syncs"] == []
 
 
+class TestDefaultDiaryYears:
+    @pytest.mark.parametrize(
+        ("today", "years"),
+        [
+            (date(2027, 6, 1), [2027]),
+            (date(2027, 1, 1), [2026, 2027]),
+            (date(2027, 1, 31), [2026, 2027]),
+            (date(2027, 2, 1), [2027]),
+            (date(2027, 12, 31), [2027]),
+        ],
+    )
+    def test_current_year_plus_previous_in_january(self, today, years):
+        assert user_diary.default_diary_years(today) == years
+
+
 class TestBackfill:
     async def test_runs_discord_members_only_and_stops_on_a_block(self, sb, diary):
         pages, calls = diary
@@ -245,14 +261,14 @@ class TestBackfill:
         sb.insert_users("zed")
         pages[("member", 1)] = _page(100, 1)
         pages[("zed", 1)] = _page(200, 1)
-        real_sync = diary_backfill.sync_member_year
+        real_sync = user_diary.sync_member_year
 
         async def flaky_sync(supabase, lbusername, year, *, dry_run=False):
             if lbusername == "member":
                 raise RuntimeError("PostgREST timeout")
             return await real_sync(supabase, lbusername, year, dry_run=dry_run)
 
-        monkeypatch.setattr(diary_backfill, "sync_member_year", flaky_sync)
+        monkeypatch.setattr(user_diary, "sync_member_year", flaky_sync)
 
         report = await diary_backfill.run(sb, 2026)
 

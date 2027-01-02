@@ -1,3 +1,10 @@
+from datetime import datetime, timezone
+
+import pytest
+
+from app.main import app
+from app.pipeline.tmdb_enrich import EnrichConfig
+from app.settings import Settings, get_settings
 from tests.conftest import TEST_SECRET
 
 JOB_ID = "11111111-2222-3333-4444-555555555555"
@@ -85,7 +92,9 @@ class TestIdempotency:
 
         spawned: list[str] = []
 
-        async def never_done(supabase, job_id, *, table, lbusername=None):
+        async def never_done(
+            supabase, job_id, *, table, lbusername=None, backfill_years=None, enrich=None
+        ):
             spawned.append(str(job_id))
             await asyncio.sleep(60)
 
@@ -149,3 +158,46 @@ class TestAuthEvaluatedBeforePayload:
     def test_no_auth_with_invalid_body_still_returns_401(self, client):
         r = client.post("/start", json={"junk": "data"})
         assert r.status_code == 401
+
+
+class TestBackfillYears:
+    def test_passes_backfill_years_to_the_orchestrator(self, client, spawned_jobs):
+        r = client.post("/start", headers=_auth(), json={"job_id": JOB_ID, "backfill_years": [2024]})
+        assert r.status_code == 202
+        assert spawned_jobs[0]["backfill_years"] == [2024]
+
+    def test_accepts_the_bounds(self, client, spawned_jobs):
+        this_year = datetime.now(timezone.utc).year
+        r = client.post(
+            "/start", headers=_auth(), json={"job_id": JOB_ID, "backfill_years": [2011, this_year]}
+        )
+        assert r.status_code == 202
+
+    def test_without_years_passes_none(self, client, spawned_jobs):
+        client.post("/start", headers=_auth(), json={"job_id": JOB_ID})
+        assert spawned_jobs[0]["backfill_years"] is None
+
+    @pytest.mark.parametrize(
+        "bad",
+        [[2010], [2999], [2024, 2024], [2020, 2021, 2022, 2023, 2024, 2025], ["x"], ["2024"], [2024.0]],
+    )
+    def test_rejects_bad_years_without_spawning(self, client, spawned_jobs, bad):
+        r = client.post("/start", headers=_auth(), json={"job_id": JOB_ID, "backfill_years": bad})
+        assert r.status_code == 422
+        assert spawned_jobs == []
+
+
+class TestEnrichConfig:
+    def test_none_without_bpdiscord_url(self, client, spawned_jobs):
+        client.post("/start", headers=_auth(), json={"job_id": JOB_ID})
+        assert spawned_jobs[0]["enrich"] is None
+
+    def test_built_from_settings(self, client, spawned_jobs):
+        app.dependency_overrides[get_settings] = lambda: Settings(
+            supabase_url="https://test.supabase.co",
+            supabase_service_role_key="k",
+            worker_shared_secret=TEST_SECRET,
+            bpdiscord_url="http://127.0.0.1:3001",
+        )
+        client.post("/start", headers=_auth(), json={"job_id": JOB_ID})
+        assert spawned_jobs[0]["enrich"] == EnrichConfig("http://127.0.0.1:3001", TEST_SECRET)

@@ -12,6 +12,7 @@ def _override_settings() -> Settings:
         supabase_url="https://test.supabase.co",
         supabase_service_role_key="test-service-role-key",
         worker_shared_secret=TEST_SECRET,
+        bpdiscord_url=None,
     )
 
 
@@ -20,9 +21,12 @@ def spawned_jobs(monkeypatch):
     """Captures job_ids that /start would have handed to orchestrator.run."""
     jobs: list[dict] = []
 
-    async def fake_run(supabase, job_id, *, table, lbusername=None):
+    async def fake_run(
+        supabase, job_id, *, table, lbusername=None, backfill_years=None, enrich=None
+    ):
         jobs.append(
-            {"supabase": supabase, "job_id": job_id, "table": table, "lbusername": lbusername}
+            {"supabase": supabase, "job_id": job_id, "table": table, "lbusername": lbusername,
+             "backfill_years": backfill_years, "enrich": enrich}
         )
 
     monkeypatch.setattr("app.main.orchestrator.run", fake_run)

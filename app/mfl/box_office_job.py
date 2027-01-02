@@ -16,11 +16,11 @@ from zoneinfo import ZoneInfo
 import httpx
 from supabase import Client
 
+from app.http import open_client
 from app.mfl.bom_pages import DailyRow, WeekendTop, parse_daily, parse_weekend_top
 from app.mfl.snapshot_job import (
     JOBS_TABLE,
     RAW_BUCKET,
-    _client,
     _get,
     _raise_if_cancelled,
     _select_all,
@@ -203,7 +203,7 @@ async def run(
         seen = await asyncio.to_thread(_seen_pages, supabase)
         due = pages_to_fetch(today_et, {(kind, key) for kind, key, _ in seen})
         state.append_log(f"{len(due)} pages due")
-        async with _client(http) as client:
+        async with open_client(http) as client:
             for i, (kind, key) in enumerate(due):
                 if i:
                     await sleep(FETCH_GAP_SECONDS)

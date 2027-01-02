@@ -7,7 +7,6 @@ import asyncio
 import gzip
 import logging
 from collections.abc import Iterator, Sequence
-from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any, Literal, TypeVar
@@ -16,6 +15,7 @@ from uuid import UUID
 import httpx
 from supabase import Client
 
+from app.http import open_client
 from app.mfl.film_solve import SolveRejected, solve_film_points
 from app.mfl.player_matching import KnownPlayer, match_players
 from app.mfl.vulture_feed import (
@@ -364,10 +364,6 @@ async def _fetch_live(client: httpx.AsyncClient) -> FetchedFeed:
     return FetchedFeed(resp.content, "live", FEED_URL, captured_at, await _hub_updated_on(client))
 
 
-def _client(http: httpx.AsyncClient | None) -> AbstractAsyncContextManager[httpx.AsyncClient]:
-    return nullcontext(http) if http is not None else httpx.AsyncClient()
-
-
 async def run(
     supabase: Client,
     job_id: UUID,
@@ -382,7 +378,7 @@ async def run(
     try:
         state.set_phase("store", **counts)
         _raise_if_cancelled(state)
-        async with _client(http) as client:
+        async with open_client(http) as client:
             fetched = await _fetch_live(client)
             _raise_if_cancelled(state)
             parsed = await asyncio.to_thread(parse_feed, fetched.raw)

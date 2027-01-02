@@ -10,11 +10,15 @@ Covers the bd-7bh acceptance criteria:
 
 from __future__ import annotations
 
+import json
+from datetime import date
 from uuid import uuid4
 
+import httpx
 import pytest
 
-from app.pipeline import film_ratings, letterboxd_throttle, orchestrator, user_films
+from app.pipeline import film_ratings, letterboxd_throttle, orchestrator, user_diary, user_films
+from app.pipeline.tmdb_enrich import EnrichConfig
 from tests.fakes import FakeSupabase
 
 JOB_ID = uuid4()
@@ -26,7 +30,37 @@ def sb() -> FakeSupabase:
     s.insert_refresh_job(JOB_ID, status="running")
     s.insert_users("alice", "bob", is_discord=True)
     s.rpcs["get_missing_films"] = lambda: ["parasite", "the-room"]
+    s.tables["user_diary_entries"] = []
+    s.tables["user_diary_syncs"] = []
     return s
+
+
+@pytest.fixture(autouse=True)
+def diary(monkeypatch):
+    """pages[(user, year)] -> entries dict, or an exception to raise. Default: an empty diary."""
+    pages: dict[tuple[str, int], object] = {}
+    calls: list[tuple[str, int]] = []
+
+    def fake_page(lbusername: str, year: int, page: int) -> dict:
+        calls.append((lbusername, year))
+        result = pages.get((lbusername, year), {})
+        if callable(result):
+            result = result()
+        if isinstance(result, Exception):
+            raise result
+        return {"entries": result}
+
+    async def _no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(user_diary, "_diary_page", fake_page)
+    monkeypatch.setattr(letterboxd_throttle, "_sleep", _no_sleep)
+    return pages, calls
+
+
+def _diary_entry(slug: str, day: str, release: int = 2019) -> dict:
+    return {"slug": slug, "release": release, "date": f"{day}T00:00:00",
+            "actions": {"rating": 4.0, "rewatched": False, "reviewed": False}}
 
 
 def _stub_letterboxdpy(monkeypatch, *, user_films_per_user: dict | None = None):
@@ -562,3 +596,306 @@ class TestPerUserScope:
         assert row["progress"]["missing_films"]["count"] == 1
         assert row["progress"]["film_ratings"]["processed"] == 1
         assert row["progress"]["film_ratings"]["total"] == 1
+
+
+MID_YEAR = date(2027, 6, 1)
+
+
+class TestDiaryPhases:
+    @pytest.mark.asyncio
+    async def test_bulk_phase_order(self, sb, monkeypatch):
+        _stub_letterboxdpy(monkeypatch)
+        await orchestrator.run(sb, JOB_ID, table="refresh_jobs", today=MID_YEAR)
+        log = sb.get_refresh_job(JOB_ID)["log_tail"]
+        order = ["user_scrape", "diary_sync", "missing_films", "film_ratings", "release_years",
+                 "tmdb_enrich"]
+        positions = [log.find(f"phase → {p}") for p in order]
+        assert -1 < positions[0] and positions == sorted(positions)
+
+    @pytest.mark.asyncio
+    async def test_years_are_defaults_plus_backfill_without_duplicates(self, sb, monkeypatch, diary):
+        _, calls = diary
+        _stub_letterboxdpy(monkeypatch)
+        await orchestrator.run(
+            sb, JOB_ID, table="refresh_jobs", backfill_years=[2024, 2026], today=date(2027, 1, 1)
+        )
+        assert sorted(calls) == [(u, y) for u in ("alice", "bob") for y in (2024, 2026, 2027)]
+        assert sb.get_refresh_job(JOB_ID)["progress"]["diary_sync"]["total"] == 6
+
+    @pytest.mark.asyncio
+    async def test_non_discord_users_are_grid_scraped_but_not_diary_synced(self, sb, monkeypatch, diary):
+        _, calls = diary
+        sb.insert_users("carol", is_discord=False)
+        _stub_letterboxdpy(monkeypatch)
+        await orchestrator.run(sb, JOB_ID, table="refresh_jobs", today=MID_YEAR)
+        assert sb.get_refresh_job(JOB_ID)["progress"]["user_scrape"]["total"] == 3
+        assert {u for u, _ in calls} == {"alice", "bob"}
+
+    @pytest.mark.asyncio
+    async def test_stores_diary_entries(self, sb, monkeypatch, diary):
+        pages, _ = diary
+        pages[("alice", 2027)] = {"101": _diary_entry("parasite", "2027-03-01")}
+        _stub_letterboxdpy(monkeypatch)
+        await orchestrator.run(sb, JOB_ID, table="refresh_jobs", today=MID_YEAR)
+        progress = sb.get_refresh_job(JOB_ID)["progress"]["diary_sync"]
+        assert [r["viewing_id"] for r in sb.tables["user_diary_entries"]] == [101]
+        assert progress["processed"] == 2
+        assert progress["entries"] == 1
+
+    @pytest.mark.asyncio
+    async def test_member_failure_is_recorded_and_run_continues(self, sb, monkeypatch, diary):
+        from letterboxdpy.core.exceptions import PrivateRouteError
+
+        pages, calls = diary
+        pages[("alice", 2027)] = PrivateRouteError("private")
+        _stub_letterboxdpy(monkeypatch)
+        await orchestrator.run(sb, JOB_ID, table="refresh_jobs", today=MID_YEAR)
+        row = sb.get_refresh_job(JOB_ID)
+        assert row["status"] == "completed"
+        assert ("bob", 2027) in calls
+        errors = [e for e in row["errors"] if e["phase"] == "diary_sync"]
+        assert [e["item"] for e in errors] == ["alice/2027"]
+        assert row["progress"]["diary_sync"]["failed"] == 1
+
+    @pytest.mark.asyncio
+    async def test_suspect_empty_is_an_error_entry(self, sb, monkeypatch):
+        sb.tables["user_diary_entries"].append(
+            {"viewing_id": 7, "lbusername": "bob", "film_slug": "x", "watched_on": "2027-02-01"}
+        )
+        _stub_letterboxdpy(monkeypatch)
+        await orchestrator.run(sb, JOB_ID, table="refresh_jobs", today=MID_YEAR)
+        row = sb.get_refresh_job(JOB_ID)
+        assert row["status"] == "completed"
+        assert [e["item"] for e in row["errors"] if e["phase"] == "diary_sync"] == ["bob/2027"]
+        assert len(sb.tables["user_diary_entries"]) == 1
+
+    @pytest.mark.asyncio
+    async def test_block_in_diary_sync_fails_the_job(self, sb, monkeypatch, diary):
+        from letterboxdpy.core.exceptions import AccessDeniedError
+
+        pages, _ = diary
+        pages[("alice", 2027)] = AccessDeniedError("IP blocked")
+        monkeypatch.setattr(letterboxd_throttle, "_RETRY_BACKOFF_SECONDS", ())
+        _stub_letterboxdpy(monkeypatch)
+        await orchestrator.run(sb, JOB_ID, table="refresh_jobs", today=MID_YEAR)
+        row = sb.get_refresh_job(JOB_ID)
+        assert row["status"] == "failed"
+        blocked = [e for e in row["errors"] if e.get("reason") == "letterboxd_blocked"]
+        assert [e["phase"] for e in blocked] == ["diary_sync"]
+        assert sb.tables["Films"] == []
+
+    @pytest.mark.asyncio
+    async def test_cancel_during_diary_sync(self, sb, monkeypatch, diary):
+        pages, calls = diary
+
+        def cancel_then_empty():
+            sb.set_refresh_job_status(JOB_ID, "cancelled")
+            return {}
+
+        pages[("alice", 2027)] = cancel_then_empty
+        _stub_letterboxdpy(monkeypatch)
+        await orchestrator.run(sb, JOB_ID, table="refresh_jobs", today=MID_YEAR)
+        assert sb.get_refresh_job(JOB_ID)["status"] == "cancelled"
+        assert calls == [("alice", 2027)]
+
+    @pytest.mark.asyncio
+    async def test_release_years_filled_from_diary(self, sb, monkeypatch, diary):
+        pages, _ = diary
+        pages[("alice", 2027)] = {"101": _diary_entry("parasite", "2027-03-01", release=2019)}
+        _stub_letterboxdpy(monkeypatch)
+        await orchestrator.run(sb, JOB_ID, table="refresh_jobs", today=MID_YEAR)
+        years = {r["film_slug"]: r.get("release_year") for r in sb.tables["Films"]}
+        assert years["parasite"] == 2019
+        assert sb.get_refresh_job(JOB_ID)["progress"]["release_years"]["filled"] == 1
+
+    @pytest.mark.asyncio
+    async def test_release_years_failure_is_recorded_and_job_completes(self, sb, monkeypatch):
+        def boom(*_args):
+            raise RuntimeError("db down")
+
+        monkeypatch.setattr(orchestrator, "fill_release_years", boom)
+        _stub_letterboxdpy(monkeypatch)
+        await orchestrator.run(sb, JOB_ID, table="refresh_jobs", today=MID_YEAR)
+        row = sb.get_refresh_job(JOB_ID)
+        assert row["status"] == "completed"
+        assert [(e["phase"], e["item"]) for e in row["errors"]] == [("release_years", "all")]
+
+    @pytest.mark.asyncio
+    async def test_per_user_run_has_no_diary_phases(self, sb_user_scope, monkeypatch, diary):
+        _, calls = diary
+        _stub_letterboxdpy(monkeypatch)
+        sb_user_scope.rpcs["get_missing_films_for_user"] = lambda params: []
+        await orchestrator.run(sb_user_scope, JOB_ID, table="user_scrape_jobs", lbusername="alice")
+        row = sb_user_scope.get_refresh_job(JOB_ID, table="user_scrape_jobs")
+        assert row["status"] == "completed"
+        assert calls == []
+        assert "diary_sync" not in row["progress"]
+        assert "release_years" not in row["progress"]
+        assert "tmdb_enrich" not in row["progress"]
+
+
+ENRICH = EnrichConfig(base_url="https://bp.example", secret="s3cret")
+
+
+def _reply(step: str, processed: int = 0, remaining: int = 0, failures=(), not_on_tmdb: int = 0):
+    return httpx.Response(200, json={
+        "step": step, "processed": processed, "not_on_tmdb": not_on_tmdb,
+        "failures": [{"tmdb_id": i, "error": "TMDB 500"} for i in failures], "remaining": remaining,
+    })
+
+
+class _Bpdiscord:
+    """Scripted replies per year; records every request body."""
+
+    def __init__(self, replies: dict[int, list]):
+        self.replies = {y: list(r) for y, r in replies.items()}
+        self.bodies: list[dict] = []
+
+    def client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(self._handle))
+
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        self.bodies.append(body)
+        reply = self.replies[body["year"]].pop(0)
+        return reply() if callable(reply) else reply
+
+
+async def _run_enrich(sb, bp: _Bpdiscord, **kwargs):
+    async with bp.client() as http:
+        await orchestrator.run(
+            sb, JOB_ID, table="refresh_jobs", today=MID_YEAR, enrich=ENRICH, http=http, **kwargs
+        )
+    return sb.get_refresh_job(JOB_ID)
+
+
+class TestTmdbEnrichPhase:
+    @pytest.mark.asyncio
+    async def test_loops_until_done(self, sb, monkeypatch):
+        _stub_letterboxdpy(monkeypatch)
+        bp = _Bpdiscord({2027: [_reply("details", 25, 5), _reply("details", 5, 0),
+                                _reply("dates", 3, 0), _reply("done")]})
+        row = await _run_enrich(sb, bp)
+        assert row["status"] == "completed"
+        assert len(bp.bodies) == 4
+        progress = row["progress"]["tmdb_enrich"]
+        assert progress["step"] == "done"
+        assert progress["processed"] == 33
+
+    @pytest.mark.asyncio
+    async def test_failed_ids_are_skipped_in_the_next_batch(self, sb, monkeypatch):
+        _stub_letterboxdpy(monkeypatch)
+        bp = _Bpdiscord({2027: [_reply("details", 24, 3, failures=[42]), _reply("done")]})
+        row = await _run_enrich(sb, bp)
+        assert bp.bodies[0]["skip_ids"] == []
+        assert bp.bodies[1]["skip_ids"] == [42]
+        assert [e["item"] for e in row["errors"] if e["phase"] == "tmdb_enrich"] == ["tmdb 42"]
+        assert row["progress"]["tmdb_enrich"]["failed"] == 1
+        assert row["status"] == "completed"
+
+    @pytest.mark.asyncio
+    async def test_a_batch_without_progress_stops_the_year(self, sb, monkeypatch):
+        _stub_letterboxdpy(monkeypatch)
+        bp = _Bpdiscord({2027: [_reply("details", 0, 9)]})
+        row = await _run_enrich(sb, bp)
+        assert len(bp.bodies) == 1
+        errors = [e for e in row["errors"] if e["phase"] == "tmdb_enrich"]
+        assert [e["item"] for e in errors] == ["year 2027"]
+        assert row["status"] == "completed"
+
+    @pytest.mark.asyncio
+    async def test_bpdiscord_error_is_recorded_and_the_job_completes(self, sb, monkeypatch):
+        _stub_letterboxdpy(monkeypatch)
+        bp = _Bpdiscord({2027: [httpx.Response(502, json={"error": "bad gateway"})]})
+        row = await _run_enrich(sb, bp)
+        assert row["status"] == "completed"
+        errors = [e for e in row["errors"] if e["phase"] == "tmdb_enrich"]
+        assert [e["item"] for e in errors] == ["year 2027"]
+        assert "502" in errors[0]["error"]
+
+    @pytest.mark.asyncio
+    async def test_each_diary_year_is_enriched(self, sb, monkeypatch):
+        _stub_letterboxdpy(monkeypatch)
+        bp = _Bpdiscord({2026: [_reply("done")], 2027: [_reply("done")]})
+        async with bp.client() as http:
+            await orchestrator.run(sb, JOB_ID, table="refresh_jobs", today=date(2027, 1, 1),
+                                   enrich=ENRICH, http=http)
+        assert [b["year"] for b in bp.bodies] == [2026, 2027]
+
+    @pytest.mark.asyncio
+    async def test_cancel_between_batches(self, sb, monkeypatch):
+        _stub_letterboxdpy(monkeypatch)
+
+        def cancel_then_reply():
+            sb.set_refresh_job_status(JOB_ID, "cancelled")
+            return _reply("details", 25, 50)
+
+        bp = _Bpdiscord({2027: [cancel_then_reply, _reply("done")]})
+        row = await _run_enrich(sb, bp)
+        assert row["status"] == "cancelled"
+        assert len(bp.bodies) == 1
+
+    @pytest.mark.asyncio
+    async def test_without_config_the_phase_is_skipped(self, sb, monkeypatch):
+        _stub_letterboxdpy(monkeypatch)
+        await orchestrator.run(sb, JOB_ID, table="refresh_jobs", today=MID_YEAR)
+        row = sb.get_refresh_job(JOB_ID)
+        assert row["status"] == "completed"
+        assert row["progress"]["tmdb_enrich"] == {"step": "skipped"}
+        assert "tmdb_enrich: skipped" in row["log_tail"]
+
+
+def _stored(sb, phase: str) -> dict:
+    return sb.get_refresh_job(JOB_ID)["progress"].get(phase, {})
+
+
+class TestLiveProgress:
+    """What the Refresh page can read from the row while an item is in flight."""
+
+    @pytest.mark.asyncio
+    async def test_user_scrape_stores_the_user_being_scraped(self, sb, monkeypatch):
+        _stub_letterboxdpy(monkeypatch)
+        seen: list[tuple[str, object]] = []
+
+        class SpyUser:
+            def __init__(self, lbusername):
+                self.lbusername = lbusername
+
+            def get_films(self):
+                seen.append((self.lbusername, _stored(sb, "user_scrape").get("current")))
+                return {"movies": {}}
+
+        monkeypatch.setattr(user_films, "User", SpyUser)
+        await orchestrator.run(sb, JOB_ID, table="refresh_jobs", today=MID_YEAR)
+        assert seen and all(user == current for user, current in seen)
+
+    @pytest.mark.asyncio
+    async def test_diary_sync_stores_the_member_year_being_synced(self, sb, monkeypatch, diary):
+        _stub_letterboxdpy(monkeypatch)
+        pages, _calls = diary
+        seen: list[tuple[str, object]] = []
+
+        def spy(user):
+            def page():
+                seen.append((f"{user}/2027", _stored(sb, "diary_sync").get("current")))
+                return {}
+            return page
+
+        pages[("alice", 2027)] = spy("alice")
+        pages[("bob", 2027)] = spy("bob")
+        await orchestrator.run(sb, JOB_ID, table="refresh_jobs", today=MID_YEAR)
+        assert [s[0] for s in seen] == ["alice/2027", "bob/2027"]
+        assert all(item == current for item, current in seen)
+
+    @pytest.mark.asyncio
+    async def test_tmdb_enrich_stores_the_year_before_its_first_batch(self, sb, monkeypatch):
+        _stub_letterboxdpy(monkeypatch)
+        seen: list[object] = []
+
+        def first_batch():
+            seen.append(_stored(sb, "tmdb_enrich").get("year"))
+            return _reply("done")
+
+        bp = _Bpdiscord({2027: [first_batch]})
+        await _run_enrich(sb, bp)
+        assert seen == [2027]

@@ -3,10 +3,15 @@
 Phases run sequentially:
   1. user_scrape   — for each user in Users, scrape rated
                      films via letterboxdpy, upsert UserFilms.
-  2. missing_films — call get_missing_films RPC, find films UserFilms references
-                     but Films doesn't have.
-  3. film_ratings  — for each missing slug, scrape Letterboxd average rating
+  2. diary_sync    — bulk only: sync each Discord member's diary for the
+                     default years plus any backfill years.
+  3. missing_films — call get_missing_films RPC, find films UserFilms or the
+                     diary references but Films doesn't have.
+  4. film_ratings  — for each missing slug, scrape Letterboxd average rating
                      + metadata via letterboxdpy.movie.Movie, upsert Films.
+  5. release_years — bulk only: fill NULL Films.release_year from the diary.
+  6. tmdb_enrich   — bulk only: drive bpdiscord's TMDB enrichment for each
+                     diary year, in batches (skipped without a config).
 
 Cancel handling: between every per-item operation we poll refresh_jobs.status.
 If status is 'cancelled', we exit cleanly within ~10s (per-item latency dominates).
@@ -23,18 +28,25 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import aclosing
+from datetime import date, datetime, timezone
 from uuid import UUID
 
+import httpx
 from supabase import Client
 
 from letterboxdpy.core.exceptions import ResourceNotFoundError
 
+from app.http import open_client
 from app.pipeline import letterboxd_throttle
+from app.pipeline.backfill_years import fill_release_years
 from app.pipeline.film_ratings import scrape_and_upsert_film, tombstone_film
 from app.pipeline.job_state import JobBlocked, JobCancelled, JobState
 from app.pipeline.missing import get_missing_film_slugs, get_missing_film_slugs_for_user
+from app.pipeline.tmdb_enrich import EnrichConfig, EnrichError, enrich_year
+from app.pipeline.user_diary import default_diary_years, sync_or_record_failure
 from app.pipeline.user_films import scrape_and_upsert_user_films
-from app.pipeline.users import fetch_users
+from app.pipeline.users import fetch_discord_members, fetch_users
 
 log = logging.getLogger("moviemaestro.orchestrator")
 
@@ -59,7 +71,7 @@ async def _phase_user_scrape(
     films_added = 0
     for i, lbu in enumerate(users, start=1):
         _check_cancel(state)
-        state.update_progress("user_scrape", current=lbu)
+        state.update_progress("user_scrape", current=lbu, flush=True)
         try:
             count = await letterboxd_throttle.call(
                 scrape_and_upsert_user_films, supabase, lbu
@@ -132,12 +144,124 @@ async def _phase_film_ratings(state: JobState, supabase: Client, slugs: list[str
     )
 
 
+async def _phase_diary_sync(
+    state: JobState, supabase: Client, years: list[int]
+) -> dict[str, int]:
+    """Returns film_slug -> release year as printed in the synced diaries."""
+    members = await asyncio.to_thread(fetch_discord_members, supabase)
+    pairs = [(m, y) for m in members for y in years]
+    state.set_phase(
+        "diary_sync", processed=0, total=len(pairs), current=None, entries=0, deleted=0, failed=0
+    )
+    state.append_log(f"diary_sync: {len(members)} members, years {years}")
+
+    release_years: dict[str, int] = {}
+    entries = deleted = failed = 0
+    for i, (lbu, year) in enumerate(pairs, start=1):
+        _check_cancel(state)
+        item = f"{lbu}/{year}"
+        state.update_progress("diary_sync", current=item, flush=True)
+        try:
+            result = await sync_or_record_failure(supabase, lbu, year)
+        except Exception as e:
+            if letterboxd_throttle.is_block_error(e):
+                raise JobBlocked("diary_sync", e) from e
+            raise
+        entries += result.entry_count
+        deleted += result.deleted
+        release_years.update(result.release_years)
+        if result.status == "failed":
+            failed += 1
+        if result.status != "complete":
+            state.add_error("diary_sync", item, result.error or result.status)
+        state.update_progress(
+            "diary_sync", processed=i, entries=entries, deleted=deleted, failed=failed
+        )
+
+    state.flush_progress()
+    state.append_log(
+        f"diary_sync complete: {entries} entries, {deleted} removed, {failed} failed"
+    )
+    return release_years
+
+
+async def _phase_release_years(
+    state: JobState, supabase: Client, release_years: dict[str, int]
+) -> None:
+    state.set_phase("release_years", filled=0)
+    _check_cancel(state)
+    try:
+        filled = await asyncio.to_thread(fill_release_years, supabase, release_years)
+    except Exception as e:  # noqa: BLE001 — the Letterboxd data is already stored
+        state.add_error("release_years", "all", e)
+        filled = 0
+    state.update_progress("release_years", filled=filled)
+    state.flush_progress()
+    state.append_log(f"release_years complete: {filled} filled")
+
+
+async def _phase_tmdb_enrich(
+    state: JobState,
+    enrich: EnrichConfig | None,
+    years: list[int],
+    http: httpx.AsyncClient | None,
+) -> None:
+    if enrich is None:
+        state.set_phase("tmdb_enrich", step="skipped")
+        state.append_log("tmdb_enrich: skipped (BPDISCORD_URL not set)")
+        return
+    totals = {"processed": 0, "not_on_tmdb": 0, "failed": 0}
+    state.set_phase("tmdb_enrich", year=None, step=None, remaining=0, **totals)
+    async with open_client(http) as client:
+        for year in years:
+            try:
+                await _enrich_one_year(state, client, enrich, year, totals)
+            except EnrichError as e:
+                state.add_error("tmdb_enrich", f"year {year}", e)
+    state.flush_progress()
+    state.append_log(
+        f"tmdb_enrich complete: {totals['processed']} processed, "
+        f"{totals['not_on_tmdb']} not on TMDB, {totals['failed']} failed"
+    )
+
+
+async def _enrich_one_year(
+    state: JobState,
+    client: httpx.AsyncClient,
+    enrich: EnrichConfig,
+    year: int,
+    totals: dict[str, int],
+) -> None:
+    _check_cancel(state)
+    state.update_progress("tmdb_enrich", year=year, step=None, remaining=None, flush=True)
+    async with aclosing(enrich_year(client, enrich, year)) as batches:
+        async for batch in batches:
+            for tmdb_id, error in batch.failures:
+                state.add_error("tmdb_enrich", f"tmdb {tmdb_id}", error)
+            totals["processed"] += batch.processed
+            totals["not_on_tmdb"] += batch.not_on_tmdb
+            totals["failed"] += len(batch.failures)
+            state.update_progress(
+                "tmdb_enrich", year=year, step=batch.step, remaining=batch.remaining, **totals
+            )
+            _check_cancel(state)
+
+
+def _diary_years(today: date | None, backfill_years: list[int] | None) -> list[int]:
+    today = today or datetime.now(timezone.utc).date()
+    return sorted(set(default_diary_years(today)) | set(backfill_years or ()))
+
+
 async def run(
     supabase: Client,
     job_id: UUID,
     *,
     table: str,
     lbusername: str | None = None,
+    backfill_years: list[int] | None = None,
+    today: date | None = None,
+    enrich: EnrichConfig | None = None,
+    http: httpx.AsyncClient | None = None,
 ) -> None:
     """Drive the refresh pipeline for one job. Designed to be spawned via
     asyncio.create_task() — never awaited from the request handler.
@@ -148,7 +272,9 @@ async def run(
         lbusername: when set, phase 1 scrapes only this user and phase 2
             scopes its missing-films query to that user's UserFilms rows.
             When None, the bulk behavior runs (all Users rows + all
-            missing slugs).
+            missing slugs) and adds the diary_sync and release_years phases.
+        backfill_years: bulk only; diary years synced on top of the defaults.
+        enrich: bulk only; where to drive TMDB enrichment. None skips the phase.
     """
     state = JobState(supabase, job_id, table=table)
     log.info(
@@ -169,8 +295,16 @@ async def run(
             return
 
         await _phase_user_scrape(state, supabase, lbusername)
+        bulk = lbusername is None
+        years = _diary_years(today, backfill_years) if bulk else []
+        release_years: dict[str, int] = {}
+        if bulk:
+            release_years = await _phase_diary_sync(state, supabase, years)
         slugs = await _phase_missing_films(state, supabase, lbusername)
         await _phase_film_ratings(state, supabase, slugs)
+        if bulk:
+            await _phase_release_years(state, supabase, release_years)
+            await _phase_tmdb_enrich(state, enrich, years, http)
 
         state.complete()
     except JobCancelled:

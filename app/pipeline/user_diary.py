@@ -1,7 +1,7 @@
 """Scrape one member's Letterboxd diary for a year and sync user_diary_entries.
 
 Letterboxd serves diary HTML only to non-datacenter IPs, so this runs from the
-local backfill (app/pipeline/diary_backfill.py), never on Railway.
+bulk refresh on the local worker and from the local backfill CLI, never on Railway.
 
 Only a `complete` scrape deletes entries the member removed from Letterboxd.
 An empty scrape for a member who already has rows that year is recorded as
@@ -11,6 +11,8 @@ year.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import warnings
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
@@ -21,9 +23,13 @@ from supabase import Client
 
 from app.pipeline import letterboxd_throttle
 
+log = logging.getLogger("moviemaestro.user_diary")
+
 # letterboxdpy warns on every page that runtimes were not fetched; we never want them.
 warnings.filterwarnings("ignore", message="Runtime data is missing", category=UserWarning)
 
+# Letterboxd launched in 2011; a diary year before that is a typo.
+FIRST_DIARY_YEAR = 2011
 PAGE_SIZE = 50
 # 100 pages is 5,000 diary entries in one year; past that the page loop is broken.
 MAX_PAGES = 100
@@ -174,9 +180,14 @@ async def sync_member_year(
         reason = "private profile" if isinstance(e, PrivateRouteError) else f"{type(e).__name__}: {e}"
         result = SyncResult(status="failed", error=reason)
         if not dry_run:
-            record_sync(supabase, lbusername, year, result)
+            await asyncio.to_thread(record_sync, supabase, lbusername, year, result)
         return result
+    return await asyncio.to_thread(_store, supabase, lbusername, year, scrape, dry_run)
 
+
+def _store(
+    supabase: Client, lbusername: str, year: int, scrape: DiaryScrape, dry_run: bool
+) -> SyncResult:
     existing = _existing_viewing_ids(supabase, lbusername, year)
     result = SyncResult(
         status="complete",
@@ -207,3 +218,30 @@ async def sync_member_year(
         ).execute()
     record_sync(supabase, lbusername, year, result)
     return result
+
+
+async def sync_or_record_failure(
+    supabase: Client, lbusername: str, year: int, *, dry_run: bool = False
+) -> SyncResult:
+    """sync_member_year, but a DB error on one member is recorded as `failed` and
+    returned so the caller can move on; a Letterboxd block still propagates."""
+    try:
+        return await sync_member_year(supabase, lbusername, year, dry_run=dry_run)
+    except Exception as e:  # noqa: BLE001 — record + continue
+        if letterboxd_throttle.is_block_error(e):
+            raise
+        result = SyncResult(status="failed", error=f"{type(e).__name__}: {e}")
+        if not dry_run:
+            try:
+                await asyncio.to_thread(record_sync, supabase, lbusername, year, result)
+            except Exception:  # noqa: BLE001 — the failure is still in the result
+                log.exception("could not record the failed sync for %s", lbusername)
+        return result
+
+
+def default_diary_years(today: date) -> list[int]:
+    """The current year, plus the previous one in January, so entries logged late for
+    December are still picked up."""
+    if today.month == 1:
+        return [today.year - 1, today.year]
+    return [today.year]

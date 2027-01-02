@@ -2,16 +2,19 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Coroutine
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt, field_validator
 
 from app.db import get_supabase
 from app.mfl import box_office_job, snapshot_job
 from app.pipeline import backfill_years, orchestrator, user_rss
+from app.pipeline.tmdb_enrich import EnrichConfig
+from app.pipeline.user_diary import FIRST_DIARY_YEAR
 from app.settings import Settings, get_settings
 
 # In-process dedupe: a network retry of /start with the same job_id should not
@@ -71,6 +74,19 @@ def require_worker_secret(
 
 class StartRequest(BaseModel):
     job_id: UUID
+    backfill_years: Annotated[list[StrictInt], Field(max_length=5)] | None = None
+
+    @field_validator("backfill_years")
+    @classmethod
+    def _plausible_unique_years(cls, years: list[int] | None) -> list[int] | None:
+        if years is None:
+            return None
+        if len(set(years)) != len(years):
+            raise ValueError("backfill_years must be unique")
+        last = datetime.now(timezone.utc).year
+        if any(not FIRST_DIARY_YEAR <= y <= last for y in years):
+            raise ValueError(f"backfill_years must be between {FIRST_DIARY_YEAR} and {last}")
+        return years
 
 
 class ScrapeUserRequest(BaseModel):
@@ -125,7 +141,12 @@ def healthz() -> dict[str, bool]:
 
 
 async def _spawn(
-    job_id: UUID, *, table: str, lbusername: str | None = None
+    job_id: UUID,
+    *,
+    table: str,
+    lbusername: str | None = None,
+    backfill_years: list[int] | None = None,
+    enrich: EnrichConfig | None = None,
 ) -> StartResponse:
     """Idempotent fire-and-forget orchestrator spawn, shared between /start
     and /scrape-user. The orchestrator updates the job row as it runs; the
@@ -138,7 +159,14 @@ async def _spawn(
     """
     return _track(
         job_id,
-        orchestrator.run(get_supabase(), job_id, table=table, lbusername=lbusername),
+        orchestrator.run(
+            get_supabase(),
+            job_id,
+            table=table,
+            lbusername=lbusername,
+            backfill_years=backfill_years,
+            enrich=enrich,
+        ),
     )
 
 
@@ -169,9 +197,25 @@ def _track(job_id: UUID, coro: Coroutine[Any, Any, None]) -> StartResponse:
     response_model=StartResponse,
     dependencies=[Depends(require_worker_secret)],
 )
-async def start(payload: StartRequest) -> StartResponse:
-    log.info("start request received: job_id=%s", payload.job_id)
-    return await _spawn(payload.job_id, table="refresh_jobs")
+async def start(
+    payload: StartRequest, settings: Annotated[Settings, Depends(get_settings)]
+) -> StartResponse:
+    log.info(
+        "start request received: job_id=%s backfill_years=%s",
+        payload.job_id,
+        payload.backfill_years,
+    )
+    enrich = (
+        EnrichConfig(settings.bpdiscord_url, settings.worker_shared_secret)
+        if settings.bpdiscord_url
+        else None
+    )
+    return await _spawn(
+        payload.job_id,
+        table="refresh_jobs",
+        backfill_years=payload.backfill_years,
+        enrich=enrich,
+    )
 
 
 @app.post(

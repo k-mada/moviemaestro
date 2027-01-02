@@ -27,13 +27,13 @@ from letterboxdpy.core.exceptions import ResourceNotFoundError
 from supabase import Client
 
 from app.pipeline import letterboxd_throttle
+from app.pipeline.backfill_years import fill_release_years
 from app.pipeline.film_ratings import scrape_and_upsert_film, tombstone_film
 from app.pipeline.missing import get_missing_film_slugs
-from app.pipeline.user_diary import SyncResult, record_sync, sync_member_year
+from app.pipeline.user_diary import sync_or_record_failure
+from app.pipeline.users import fetch_discord_members
 
 log = logging.getLogger("moviemaestro.diary_backfill")
-
-SLUG_BATCH = 200
 
 
 @dataclass
@@ -46,12 +46,6 @@ class BackfillReport:
     film_failures: list[str] = field(default_factory=list)
     years_filled: int = 0
     blocked: bool = False
-
-
-def discord_members(supabase: Client) -> list[str]:
-    """Users rows with is_discord = true. Non-Discord profiles count nowhere in Wrapped."""
-    resp = supabase.table("Users").select("lbusername").eq("is_discord", True).execute()
-    return sorted({r["lbusername"] for r in (resp.data or []) if r.get("lbusername")})
 
 
 async def _scrape_missing_films(supabase: Client, report: BackfillReport) -> None:
@@ -68,60 +62,15 @@ async def _scrape_missing_films(supabase: Client, report: BackfillReport) -> Non
             report.film_failures.append(f"{slug}: {type(e).__name__}: {e}")
 
 
-def fill_release_years(supabase: Client, release_years: dict[str, int]) -> int:
-    """Set Films.release_year from the diary only where it is still NULL."""
-    max_year = datetime.now(timezone.utc).year + 5
-    plausible = {s: y for s, y in release_years.items() if 1888 <= y <= max_year}
-    slugs = sorted(plausible)
-    filled = 0
-    for i in range(0, len(slugs), SLUG_BATCH):
-        resp = (
-            supabase.table("Films")
-            .select("film_slug")
-            .in_("film_slug", slugs[i : i + SLUG_BATCH])
-            .is_("release_year", "null")
-            .execute()
-        )
-        for row in resp.data or []:
-            slug = row["film_slug"]
-            updated = (
-                supabase.table("Films")
-                .update({"release_year": plausible[slug]})
-                .eq("film_slug", slug)
-                .is_("release_year", "null")
-                .execute()
-            )
-            filled += 1 if updated.data else 0
-    return filled
-
-
-async def _sync_or_record_failure(
-    supabase: Client, lbusername: str, year: int, dry_run: bool
-) -> SyncResult:
-    """A DB error on one member must not stop the rest; a block still does."""
-    try:
-        return await sync_member_year(supabase, lbusername, year, dry_run=dry_run)
-    except Exception as e:  # noqa: BLE001 — record + continue
-        if letterboxd_throttle.is_block_error(e):
-            raise
-        result = SyncResult(status="failed", error=f"{type(e).__name__}: {e}")
-        if not dry_run:
-            try:
-                await asyncio.to_thread(record_sync, supabase, lbusername, year, result)
-            except Exception:  # noqa: BLE001 — the failure is still in the report
-                log.exception("could not record the failed sync for %s", lbusername)
-        return result
-
-
 async def run(
     supabase: Client, year: int, *, users: list[str] | None = None, dry_run: bool = False
 ) -> BackfillReport:
     report = BackfillReport()
-    members = users or await asyncio.to_thread(discord_members, supabase)
+    members = users or await asyncio.to_thread(fetch_discord_members, supabase)
     release_years: dict[str, int] = {}
     try:
         for i, lbusername in enumerate(members, start=1):
-            result = await _sync_or_record_failure(supabase, lbusername, year, dry_run)
+            result = await sync_or_record_failure(supabase, lbusername, year, dry_run=dry_run)
             report.members[lbusername] = result.status
             report.entries += result.entry_count
             report.deleted += result.deleted
