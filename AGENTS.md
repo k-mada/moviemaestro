@@ -65,9 +65,17 @@ cp -rf source dest          # NOT: cp -r source dest
 - Writes: raw gzip to `mflv-raw` at `bom/<kind>/<page_key>/<hash>.html.gz`, the `mflv_bom_pages` row, then `mflv_bom_releases` (daily rows set `release_start = date - days + 1`) and `mflv_box_office` (`To Date` per release per day), or `mflv_box_office_weekends` (the first row, keyed on the Sunday). A weekend whose No. 1 release is not in `mflv_bom_releases` yet stores nothing and adds a job error; the next run retries it.
 - Cancellation is checked before each page.
 
+## Bulk refresh diary and TMDB phases
+
+`POST /start` (body `{ job_id, backfill_years? }`) runs `app/pipeline/orchestrator.run` on `refresh_jobs`. Bulk only (never `/scrape-user`): `diary_sync` runs after `user_scrape` for every Discord member and each year from `user_diary.default_diary_years` (current year, plus the previous one in January) plus `backfill_years`; `release_years` runs after `film_ratings` (`backfill_years.fill_release_years`); `tmdb_enrich` runs last.
+
+- `diary_sync` uses `user_diary.sync_or_record_failure`: a failed or `suspect_empty` member-year is an `errors[]` entry with item `<user>/<year>`, and the run goes on; a block raises `JobBlocked("diary_sync", ...)`.
+- `tmdb_enrich` (`app/pipeline/tmdb_enrich.py`) posts `{ year, limit: 25, skip_ids }` to bpdiscord's `POST /api/internal/enrich-films` with the worker secret until the reply's `step` is `done`. `processed` counts ids handled without an error (including `not_on_tmdb`); failed ids go back in `skip_ids`. An HTTP error, an off-contract reply or a batch with no progress stops that year with an error; the job still completes. Without `BPDISCORD_URL` the phase records `{ step: "skipped" }`.
+- Diary HTML is blocked from Railway, so bulk refreshes run through a local worker.
+
 ## Diary backfill (local only)
 
-`uv run python -m app.pipeline.diary_backfill --year 2026 [--user NAME ...] [--dry-run] [--no-enrich]` feeds bpdiscord's Wrapped page. Letterboxd blocks Railway's IP for diary HTML, so it runs from a residential machine with the service-role `.env`; there is no endpoint.
+`uv run python -m app.pipeline.diary_backfill --year 2026 [--user NAME ...] [--dry-run] [--no-enrich]` does the same diary work without bpdiscord. Letterboxd blocks Railway's IP for diary HTML, so it runs from a residential machine with the service-role `.env`.
 
 - Members: `Users` with `is_discord = true` (or the `--user` list). One page of 50 per `letterboxd_throttle.call`; a block stops the whole run, any other scrape error records the member as `failed` and moves on.
 - `app/pipeline/user_diary.py` upserts `user_diary_entries` on `viewing_id` (date, rating as logged or NULL, rewatch, review flag) and writes one `user_diary_syncs` row per member and year. Only a `complete` scrape deletes that year's stored entries missing from Letterboxd; an empty scrape over stored entries is `suspect_empty` and deletes nothing.
