@@ -122,15 +122,16 @@ class JobState:
         self._last_flush_at = time.monotonic()
 
     @_locked
-    def update_progress(self, phase: str, **fields: Any) -> None:
-        """Throttled progress update — flushes on cadence."""
+    def update_progress(self, phase: str, *, flush: bool = False, **fields: Any) -> None:
+        """Throttled progress update — flushes on cadence, or now with `flush`."""
         if phase not in self._progress:
             self._progress[phase] = {}
         self._progress[phase].update(fields)
         self._items_since_flush += 1
         now = time.monotonic()
         if (
-            self._items_since_flush >= PROGRESS_FLUSH_EVERY_ITEMS
+            flush
+            or self._items_since_flush >= PROGRESS_FLUSH_EVERY_ITEMS
             or now - self._last_flush_at >= PROGRESS_FLUSH_EVERY_SECONDS
         ):
             self._flush_progress(now)

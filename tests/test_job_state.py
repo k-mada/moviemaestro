@@ -102,6 +102,13 @@ class TestProgressThrottling:
         s.update_progress("user_scrape", processed=2)
         assert len(sb.writes) >= 1
 
+    def test_update_with_flush_writes_immediately(self, sb):
+        s = JobState(sb, JOB_ID, table='refresh_jobs')
+        s.set_phase("user_scrape", total=10)
+        sb.writes.clear()
+        s.update_progress("user_scrape", current="alice", flush=True)
+        assert _update_payloads(sb)[-1]["progress"]["user_scrape"]["current"] == "alice"
+
     def test_flush_progress_forces_write(self, sb):
         s = JobState(sb, JOB_ID, table='refresh_jobs')
         s.set_phase("user_scrape", total=10)

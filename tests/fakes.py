@@ -29,6 +29,7 @@ Built-in RPC stubs:
 
 from __future__ import annotations
 
+import copy
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -369,7 +370,8 @@ class _Table:
             updated = []
             for r in rows:
                 if all(f.matches(r) for f in self._filters):
-                    r.update(self._payload)
+                    # A copy, as a real write is: the caller may keep mutating its dicts.
+                    r.update(copy.deepcopy(self._payload))
                     updated.append(r)
             self.sb.writes.append({
                 "table": self.name, "op": "update",

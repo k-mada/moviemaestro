@@ -843,3 +843,59 @@ class TestTmdbEnrichPhase:
         assert row["status"] == "completed"
         assert row["progress"]["tmdb_enrich"] == {"step": "skipped"}
         assert "tmdb_enrich: skipped" in row["log_tail"]
+
+
+def _stored(sb, phase: str) -> dict:
+    return sb.get_refresh_job(JOB_ID)["progress"].get(phase, {})
+
+
+class TestLiveProgress:
+    """What the Refresh page can read from the row while an item is in flight."""
+
+    @pytest.mark.asyncio
+    async def test_user_scrape_stores_the_user_being_scraped(self, sb, monkeypatch):
+        _stub_letterboxdpy(monkeypatch)
+        seen: list[tuple[str, object]] = []
+
+        class SpyUser:
+            def __init__(self, lbusername):
+                self.lbusername = lbusername
+
+            def get_films(self):
+                seen.append((self.lbusername, _stored(sb, "user_scrape").get("current")))
+                return {"movies": {}}
+
+        monkeypatch.setattr(user_films, "User", SpyUser)
+        await orchestrator.run(sb, JOB_ID, table="refresh_jobs", today=MID_YEAR)
+        assert seen and all(user == current for user, current in seen)
+
+    @pytest.mark.asyncio
+    async def test_diary_sync_stores_the_member_year_being_synced(self, sb, monkeypatch, diary):
+        _stub_letterboxdpy(monkeypatch)
+        pages, _calls = diary
+        seen: list[tuple[str, object]] = []
+
+        def spy(user):
+            def page():
+                seen.append((f"{user}/2027", _stored(sb, "diary_sync").get("current")))
+                return {}
+            return page
+
+        pages[("alice", 2027)] = spy("alice")
+        pages[("bob", 2027)] = spy("bob")
+        await orchestrator.run(sb, JOB_ID, table="refresh_jobs", today=MID_YEAR)
+        assert [s[0] for s in seen] == ["alice/2027", "bob/2027"]
+        assert all(item == current for item, current in seen)
+
+    @pytest.mark.asyncio
+    async def test_tmdb_enrich_stores_the_year_before_its_first_batch(self, sb, monkeypatch):
+        _stub_letterboxdpy(monkeypatch)
+        seen: list[object] = []
+
+        def first_batch():
+            seen.append(_stored(sb, "tmdb_enrich").get("year"))
+            return _reply("done")
+
+        bp = _Bpdiscord({2027: [first_batch]})
+        await _run_enrich(sb, bp)
+        assert seen == [2027]

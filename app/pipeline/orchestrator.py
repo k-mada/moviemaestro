@@ -71,7 +71,7 @@ async def _phase_user_scrape(
     films_added = 0
     for i, lbu in enumerate(users, start=1):
         _check_cancel(state)
-        state.update_progress("user_scrape", current=lbu)
+        state.update_progress("user_scrape", current=lbu, flush=True)
         try:
             count = await letterboxd_throttle.call(
                 scrape_and_upsert_user_films, supabase, lbu
@@ -160,7 +160,7 @@ async def _phase_diary_sync(
     for i, (lbu, year) in enumerate(pairs, start=1):
         _check_cancel(state)
         item = f"{lbu}/{year}"
-        state.update_progress("diary_sync", current=item)
+        state.update_progress("diary_sync", current=item, flush=True)
         try:
             result = await sync_or_record_failure(supabase, lbu, year)
         except Exception as e:
@@ -233,6 +233,7 @@ async def _enrich_one_year(
     totals: dict[str, int],
 ) -> None:
     _check_cancel(state)
+    state.update_progress("tmdb_enrich", year=year, step=None, remaining=None, flush=True)
     async with aclosing(enrich_year(client, enrich, year)) as batches:
         async for batch in batches:
             for tmdb_id, error in batch.failures:
