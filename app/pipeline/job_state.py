@@ -7,25 +7,42 @@ terminal status transitions.
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import logging
+import threading
 import time
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, TypeVar
 from uuid import UUID
 
 from supabase import Client
 
 log = logging.getLogger("moviemaestro.job_state")
 
+T = TypeVar("T")
+
 LOG_TAIL_LINES = 50
 PROGRESS_FLUSH_EVERY_ITEMS = 5
 PROGRESS_FLUSH_EVERY_SECONDS = 3.0
+WORKER_SHUTDOWN_MESSAGE = "worker shut down mid-job"
 
 
 def _utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _locked(method: Callable[..., T]) -> Callable[..., T]:
+    # On shutdown a cancelled to_thread step can still be using this JobState
+    # while fail_on_shutdown writes from another thread.
+    @functools.wraps(method)
+    def wrapper(self: "JobState", *args: Any, **kwargs: Any) -> T:
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
 
 
 class JobCancelled(Exception):
@@ -55,11 +72,13 @@ class JobState:
         self._log: deque[str] = deque(maxlen=LOG_TAIL_LINES)
         self._last_flush_at = 0.0
         self._items_since_flush = 0
+        self._lock = threading.RLock()
 
     # --- reads ----------------------------------------------------------------
 
-    def is_cancelled(self) -> bool:
-        """One-shot poll of the job's status. Cheap (PK lookup)."""
+    def should_stop(self) -> bool:
+        """One-shot poll: should this worker stop? True once the row is no longer
+        'running' — cancelled by an admin, or failed by bpdiscord as stale."""
         resp = (
             self.supabase.table(self.table)
             .select("status")
@@ -70,7 +89,7 @@ class JobState:
         if resp is None or not getattr(resp, "data", None):
             # Row vanished — treat as cancelled so we exit cleanly.
             return True
-        return resp.data["status"] == "cancelled"
+        return resp.data["status"] != "running"
 
     def another_job_running(self) -> bool:
         """Defense-in-depth single-flight check: is another job 'running'?
@@ -91,6 +110,7 @@ class JobState:
 
     # --- progress / phase -----------------------------------------------------
 
+    @_locked
     def set_phase(self, phase: str, **initial_progress: Any) -> None:
         """Move to a new phase. Forces an immediate flush."""
         if phase not in self._progress:
@@ -101,6 +121,7 @@ class JobState:
         self._items_since_flush = 0
         self._last_flush_at = time.monotonic()
 
+    @_locked
     def update_progress(self, phase: str, **fields: Any) -> None:
         """Throttled progress update — flushes on cadence."""
         if phase not in self._progress:
@@ -114,6 +135,7 @@ class JobState:
         ):
             self._flush_progress(now)
 
+    @_locked
     def flush_progress(self) -> None:
         """Force a flush — call at phase boundaries and terminal transitions."""
         self._flush_progress(time.monotonic())
@@ -125,6 +147,7 @@ class JobState:
 
     # --- errors / log ---------------------------------------------------------
 
+    @_locked
     def add_error(self, phase: str, item: str, error: str | Exception) -> None:
         entry = {
             "phase": phase,
@@ -136,12 +159,14 @@ class JobState:
         self.append_log(f"ERROR {phase}/{item}: {entry['error']}")
         self._write({"errors": self._errors})
 
+    @_locked
     def append_log(self, line: str) -> None:
         ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
         self._log.append(f"[{ts}] {line}")
 
     # --- terminal transitions -------------------------------------------------
 
+    @_locked
     def complete(self) -> None:
         landed = self._write(
             {
@@ -150,8 +175,7 @@ class JobState:
                 "finished_at": _utcnow_iso(),
                 "progress": self._progress,
                 "errors": self._errors,
-            },
-            only_if_running=True,
+            }
         )
         if landed:
             log.info("job %s completed (errors=%d)", self.job_id, len(self._errors))
@@ -162,6 +186,7 @@ class JobState:
                 self.job_id,
             )
 
+    @_locked
     def fail(self, message: str) -> None:
         self.append_log(f"FAILED: {message}")
         landed = self._write(
@@ -171,8 +196,7 @@ class JobState:
                 "finished_at": _utcnow_iso(),
                 "progress": self._progress,
                 "errors": self._errors + [{"phase": "orchestrator", "item": None, "error": message, "at": _utcnow_iso()}],
-            },
-            only_if_running=True,
+            }
         )
         if landed:
             log.error("job %s failed: %s", self.job_id, message)
@@ -182,11 +206,12 @@ class JobState:
                 self.job_id,
             )
 
+    @_locked
     def fail_blocked(self, phase: str, error: Exception) -> None:
         """Terminal transition for a Letterboxd block. Same write as fail(),
         but the appended error carries reason='letterboxd_blocked' so clients
         can distinguish a transient, retry-worthy block from a generic failure.
-        Reuses only_if_running so a racing cancel still wins."""
+        Guarded on status='running' so a racing cancel still wins."""
         msg = f"{type(error).__name__}: {error}"
         self.append_log(f"BLOCKED ({phase}): {msg}")
         landed = self._write(
@@ -205,8 +230,7 @@ class JobState:
                         "at": _utcnow_iso(),
                     }
                 ],
-            },
-            only_if_running=True,
+            }
         )
         if landed:
             log.warning("job %s blocked by Letterboxd during %s phase", self.job_id, phase)
@@ -216,31 +240,45 @@ class JobState:
                 self.job_id,
             )
 
+    @_locked
     def mark_cancelled(self) -> None:
-        """Confirm a cancellation that was initiated externally (status flipped
-        to 'cancelled' by bpdiscord). We just stamp finished_at and flush."""
+        """Stop after the row left 'running'. Stamp finished_at only on an admin
+        cancel; a row bpdiscord failed as stale keeps its own terminal fields."""
         self.append_log("cancelled — stopping work")
-        self._write(
+        landed = self._write(
             {
                 "phase": None,
                 "finished_at": _utcnow_iso(),
                 "progress": self._progress,
                 "errors": self._errors,
-            }
+            },
+            only_if_status="cancelled",
         )
-        log.info("job %s cancelled", self.job_id)
+        if landed:
+            log.info("job %s cancelled", self.job_id)
+        else:
+            log.info("job %s: row no longer running and not cancelled — stopping", self.job_id)
+
+    async def fail_on_shutdown(self) -> None:
+        """Best-effort terminal write when the worker process shuts down mid-job.
+        Off the event loop so the shutdown timeout holds; never raises."""
+        try:
+            await asyncio.to_thread(self.fail, WORKER_SHUTDOWN_MESSAGE)
+        except Exception:  # noqa: BLE001
+            log.exception("job %s: could not record worker shutdown", self.job_id)
 
     # --- raw write ------------------------------------------------------------
 
-    def _write(self, fields: dict[str, Any], *, only_if_running: bool = False) -> bool:
-        # Always include the current log_tail snapshot.
-        # only_if_running: terminal writes (complete/fail) pass this so an
-        # externally-set cancellation that landed between the last is_cancelled()
-        # poll and this write isn't clobbered. Returns whether the row was
-        # actually updated.
+    @_locked
+    def _write(self, fields: dict[str, Any], *, only_if_status: str = "running") -> bool:
+        # Every write is guarded on status so a late worker cannot overwrite a row
+        # that was cancelled or failed under it. Returns whether the row was updated.
         payload = {**fields, "log_tail": "\n".join(self._log), "updated_at": _utcnow_iso()}
-        query = self.supabase.table(self.table).update(payload).eq("id", self.job_id)
-        if only_if_running:
-            query = query.eq("status", "running")
-        resp = query.execute()
+        resp = (
+            self.supabase.table(self.table)
+            .update(payload)
+            .eq("id", self.job_id)
+            .eq("status", only_if_status)
+            .execute()
+        )
         return bool(getattr(resp, "data", None))

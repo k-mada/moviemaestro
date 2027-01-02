@@ -235,6 +235,9 @@ async def run(
         state.complete()
     except JobCancelled:
         state.mark_cancelled()
+    except asyncio.CancelledError:
+        await state.fail_on_shutdown()
+        raise
     except Exception as exc:  # noqa: BLE001
         log.exception("box office job %s crashed", job_id)
         state.fail(f"{type(exc).__name__}: {exc}")

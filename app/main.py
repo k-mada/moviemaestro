@@ -1,6 +1,7 @@
 import asyncio
 import logging
-from collections.abc import Coroutine
+from collections.abc import AsyncIterator, Coroutine
+from contextlib import asynccontextmanager
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -22,7 +23,30 @@ _active_jobs: dict[UUID, asyncio.Task] = {}
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("moviemaestro")
 
-app = FastAPI(title="moviemaestro", version="0.1.0")
+SHUTDOWN_GRACE_SECONDS = 10.0
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    yield
+    await _cancel_background_tasks()
+
+
+async def _cancel_background_tasks() -> None:
+    """Cancel in-flight jobs so each records a terminal status. Must run in lifespan
+    shutdown: uvicorn re-raises SIGTERM after serve(), before asyncio cancels tasks."""
+    tasks = list(_background_tasks)
+    if not tasks:
+        return
+    log.warning("shutdown: cancelling %d in-flight job(s)", len(tasks))
+    for task in tasks:
+        task.cancel()
+    _, pending = await asyncio.wait(tasks, timeout=SHUTDOWN_GRACE_SECONDS)
+    if pending:
+        log.error("shutdown: %d job(s) did not finish cancelling in time", len(pending))
+
+
+app = FastAPI(title="moviemaestro", version="0.1.0", lifespan=_lifespan)
 
 # auto_error=False so missing creds surface as 401 (our custom check) rather
 # than FastAPI's default 403 from HTTPBearer.

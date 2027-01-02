@@ -40,7 +40,7 @@ log = logging.getLogger("moviemaestro.orchestrator")
 
 
 def _check_cancel(state: JobState) -> None:
-    if state.is_cancelled():
+    if state.should_stop():
         raise JobCancelled()
 
 
@@ -175,6 +175,9 @@ async def run(
         state.complete()
     except JobCancelled:
         state.mark_cancelled()
+    except asyncio.CancelledError:
+        await state.fail_on_shutdown()
+        raise
     except JobBlocked as b:
         state.fail_blocked(b.phase, b.error)
     except Exception as e:  # noqa: BLE001

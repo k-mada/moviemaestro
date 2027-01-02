@@ -1,3 +1,4 @@
+import threading
 import time
 from uuid import uuid4
 
@@ -24,17 +25,24 @@ def _update_payloads(sb: FakeSupabase) -> list[dict]:
 class TestCancelDetection:
     def test_returns_false_for_running(self, sb):
         s = JobState(sb, JOB_ID, table='refresh_jobs')
-        assert s.is_cancelled() is False
+        assert s.should_stop() is False
 
     def test_returns_true_for_cancelled(self, sb):
         sb.set_refresh_job_status(JOB_ID, "cancelled")
         s = JobState(sb, JOB_ID, table='refresh_jobs')
-        assert s.is_cancelled() is True
+        assert s.should_stop() is True
+
+    @pytest.mark.parametrize("status", ["failed", "completed"])
+    def test_returns_true_when_row_no_longer_running(self, sb, status):
+        # bpdiscord fails a running row that stops reporting; a late worker must stop.
+        sb.set_refresh_job_status(JOB_ID, status)
+        s = JobState(sb, JOB_ID, table='refresh_jobs')
+        assert s.should_stop() is True
 
     def test_returns_true_when_row_missing(self, sb):
         s = JobState(sb, uuid4(), table='refresh_jobs')  # unknown id
         # Defensive: a missing row means someone deleted it — treat as cancel.
-        assert s.is_cancelled() is True
+        assert s.should_stop() is True
 
 
 class TestAnotherJobRunning:
@@ -135,6 +143,79 @@ class TestErrors:
         assert "ERROR film_ratings/parasite" in row["log_tail"]
 
 
+class TestRowNoLongerRunning:
+    STALE = {"phase": "trigger", "item": None, "error": "stale: worker stopped reporting"}
+
+    @pytest.fixture
+    def failed_row(self, sb):
+        row = sb.get_refresh_job(JOB_ID)
+        row.update(status="failed", finished_at="then", errors=[self.STALE], progress={"p": 1})
+        return row
+
+    def test_progress_and_error_writes_do_not_land(self, sb, failed_row):
+        s = JobState(sb, JOB_ID, table='refresh_jobs')
+        s.set_phase("film_ratings", processed=0)
+        s.update_progress("film_ratings", processed=3)
+        s.flush_progress()
+        s.add_error("film_ratings", "parasite", "boom")
+        assert failed_row["errors"] == [self.STALE]
+        assert failed_row["progress"] == {"p": 1}
+        assert failed_row["phase"] is None
+
+    def test_mark_cancelled_leaves_a_failed_row_alone(self, sb, failed_row):
+        s = JobState(sb, JOB_ID, table='refresh_jobs')
+        s.mark_cancelled()
+        assert failed_row["errors"] == [self.STALE]
+        assert failed_row["finished_at"] == "then"
+
+
+class TestThreadSafety:
+    def test_mutation_waits_for_an_in_flight_write(self, sb, monkeypatch):
+        # A cancelled to_thread step keeps running while the shutdown write runs.
+        s = JobState(sb, JOB_ID, table='refresh_jobs')
+        inside, release = threading.Event(), threading.Event()
+        real_table = sb.table
+
+        def slow_table(name):
+            inside.set()
+            release.wait(timeout=5)
+            return real_table(name)
+
+        monkeypatch.setattr(sb, "table", slow_table)
+        writer = threading.Thread(target=s.flush_progress)
+        writer.start()
+        assert inside.wait(timeout=5)
+        logger = threading.Thread(target=s.append_log, args=("late line",))
+        logger.start()
+        logger.join(timeout=0.1)
+        lines_during_write = len(s._log)
+        release.set()
+        writer.join(timeout=5)
+        logger.join(timeout=5)
+        assert lines_during_write == 0
+        assert len(s._log) == 1
+
+
+class TestShutdown:
+    @pytest.mark.asyncio
+    async def test_fail_on_shutdown_marks_failed(self, sb):
+        s = JobState(sb, JOB_ID, table='refresh_jobs')
+        await s.fail_on_shutdown()
+        row = sb.get_refresh_job(JOB_ID)
+        assert row["status"] == "failed"
+        assert any(e["error"] == job_state.WORKER_SHUTDOWN_MESSAGE for e in row["errors"])
+
+    @pytest.mark.asyncio
+    async def test_fail_on_shutdown_swallows_write_errors(self, sb, monkeypatch):
+        s = JobState(sb, JOB_ID, table='refresh_jobs')
+
+        def boom(*_a, **_k):
+            raise ConnectionError("supabase unreachable")
+
+        monkeypatch.setattr(s, "_write", boom)
+        await s.fail_on_shutdown()
+
+
 class TestTerminalStates:
     def test_complete_sets_status_and_finished_at(self, sb):
         s = JobState(sb, JOB_ID, table='refresh_jobs')
@@ -162,7 +243,7 @@ class TestTerminalStates:
         assert row["finished_at"] is not None
 
     def test_complete_is_noop_when_row_already_cancelled(self, sb):
-        # Race: admin cancels between last is_cancelled() poll and complete().
+        # Race: admin cancels between last should_stop() poll and complete().
         # The terminal write must not overwrite the cancelled status.
         sb.set_refresh_job_status(JOB_ID, "cancelled")
         s = JobState(sb, JOB_ID, table='refresh_jobs')
