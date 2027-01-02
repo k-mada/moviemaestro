@@ -137,8 +137,8 @@ async def test_per_user_run_has_no_diary_phases(sb, monkeypatch):
 **Interfaces:**
 - Produces: `@dataclass(frozen=True) EnrichConfig(base_url: str, secret: str)`.
 - Produces: `@dataclass EnrichBatch(step: Literal["details", "dates", "done"], processed: int, not_on_tmdb: int, failures: list[tuple[int, str]], remaining: int)`.
-- Produces: `post_enrich_batch(client: httpx.Client, config: EnrichConfig, year: int, skip_ids: list[int], limit: int = 25) -> EnrichBatch`. It raises `httpx.HTTPError` on a transport error or a status that is not 2xx. The timeout is 120 s.
-- Produces: `run(..., enrich: EnrichConfig | None = None)`: the new keyword on the Task 2 signature. The phase runs after `release_years`, and only in the bulk path.
+- Produces: `async post_enrich_batch(http: httpx.AsyncClient, config: EnrichConfig, year: int, skip_ids: list[int], limit: int = 25) -> EnrichBatch`. It raises `httpx.HTTPError` on a transport error or a status that is not 2xx, and `ValueError` on an unknown step. The timeout is 120 s. Async, as in `app/mfl/` (no thread).
+- Produces: `run(..., enrich: EnrichConfig | None = None, http: httpx.AsyncClient | None = None)`: new keywords on the Task 2 signature (`http` is for tests). The phase runs after `release_years`, and only in the bulk path.
 - Produces progress key: `tmdb_enrich = {year, step, processed, remaining, not_on_tmdb, failed}`. When `enrich is None`, the value is `{step: "skipped"}`.
 - The wire contract is the endpoint contract in Task 5. JSON keys are snake_case.
 
@@ -219,7 +219,7 @@ def test_enrich_config_from_settings(client, spy_run, monkeypatch): ...  # BPDIS
   - details: `planEnrichment(year).tmdbIds` minus `skipIds`. When the list has items, take the first `limit`, run `enrichOne` with concurrency 5, and set `remaining = list.length - batch.length`.
   - dates: else, `planReleaseDates(year)` minus `skipIds`, with `refreshDatesOne`.
   - done: else, `{ step: "done", processed: 0, remaining: 0 }`.
-- HTTP: `POST /api/internal/enrich-films`, body `{ year, limit?, skip_ids? }`, 200 `{ step, processed, not_on_tmdb, failures: [{ tmdb_id, error }], remaining }`, 400 on bad input, 401 on a bad secret, 500 if `TMDB_READ_API_TOKEN` is missing.
+- HTTP: `POST /api/internal/enrich-films`, body `{ year, limit?, skip_ids? }`, 200 `{ step, processed, not_on_tmdb, failures: [{ tmdb_id, error }], remaining }`. `processed` = ids in this batch handled without an error (it includes `not_on_tmdb`); failed ids are only in `failures`. The worker stops a year when `processed` is 0 and `failures` is empty, 400 on bad input, 401 on a bad secret, 500 if `TMDB_READ_API_TOKEN` is missing.
 - Do not call `setTmdbTimeout` in the handler. It is global to the process, and it would change the interactive actor-graph calls.
 
 - [ ] **Step 1: Write the failing tests**

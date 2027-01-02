@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     supabase_url: str
     supabase_service_role_key: str
     worker_shared_secret: str
+    bpdiscord_url: str | None = None
 
 
 @lru_cache

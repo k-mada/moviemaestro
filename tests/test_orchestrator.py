@@ -10,12 +10,15 @@ Covers the bd-7bh acceptance criteria:
 
 from __future__ import annotations
 
+import json
 from datetime import date
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from app.pipeline import film_ratings, letterboxd_throttle, orchestrator, user_diary, user_films
+from app.pipeline.tmdb_enrich import EnrichConfig
 from tests.fakes import FakeSupabase
 
 JOB_ID = uuid4()
@@ -604,7 +607,8 @@ class TestDiaryPhases:
         _stub_letterboxdpy(monkeypatch)
         await orchestrator.run(sb, JOB_ID, table="refresh_jobs", today=MID_YEAR)
         log = sb.get_refresh_job(JOB_ID)["log_tail"]
-        order = ["user_scrape", "diary_sync", "missing_films", "film_ratings", "release_years"]
+        order = ["user_scrape", "diary_sync", "missing_films", "film_ratings", "release_years",
+                 "tmdb_enrich"]
         positions = [log.find(f"phase → {p}") for p in order]
         assert -1 < positions[0] and positions == sorted(positions)
 
@@ -727,3 +731,115 @@ class TestDiaryPhases:
         assert calls == []
         assert "diary_sync" not in row["progress"]
         assert "release_years" not in row["progress"]
+        assert "tmdb_enrich" not in row["progress"]
+
+
+ENRICH = EnrichConfig(base_url="https://bp.example", secret="s3cret")
+
+
+def _reply(step: str, processed: int = 0, remaining: int = 0, failures=(), not_on_tmdb: int = 0):
+    return httpx.Response(200, json={
+        "step": step, "processed": processed, "not_on_tmdb": not_on_tmdb,
+        "failures": [{"tmdb_id": i, "error": "TMDB 500"} for i in failures], "remaining": remaining,
+    })
+
+
+class _Bpdiscord:
+    """Scripted replies per year; records every request body."""
+
+    def __init__(self, replies: dict[int, list]):
+        self.replies = {y: list(r) for y, r in replies.items()}
+        self.bodies: list[dict] = []
+
+    def client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(self._handle))
+
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        self.bodies.append(body)
+        reply = self.replies[body["year"]].pop(0)
+        return reply() if callable(reply) else reply
+
+
+async def _run_enrich(sb, bp: _Bpdiscord, **kwargs):
+    async with bp.client() as http:
+        await orchestrator.run(
+            sb, JOB_ID, table="refresh_jobs", today=MID_YEAR, enrich=ENRICH, http=http, **kwargs
+        )
+    return sb.get_refresh_job(JOB_ID)
+
+
+class TestTmdbEnrichPhase:
+    @pytest.mark.asyncio
+    async def test_loops_until_done(self, sb, monkeypatch):
+        _stub_letterboxdpy(monkeypatch)
+        bp = _Bpdiscord({2027: [_reply("details", 25, 5), _reply("details", 5, 0),
+                                _reply("dates", 3, 0), _reply("done")]})
+        row = await _run_enrich(sb, bp)
+        assert row["status"] == "completed"
+        assert len(bp.bodies) == 4
+        progress = row["progress"]["tmdb_enrich"]
+        assert progress["step"] == "done"
+        assert progress["processed"] == 33
+
+    @pytest.mark.asyncio
+    async def test_failed_ids_are_skipped_in_the_next_batch(self, sb, monkeypatch):
+        _stub_letterboxdpy(monkeypatch)
+        bp = _Bpdiscord({2027: [_reply("details", 24, 3, failures=[42]), _reply("done")]})
+        row = await _run_enrich(sb, bp)
+        assert bp.bodies[0]["skip_ids"] == []
+        assert bp.bodies[1]["skip_ids"] == [42]
+        assert [e["item"] for e in row["errors"] if e["phase"] == "tmdb_enrich"] == ["tmdb 42"]
+        assert row["progress"]["tmdb_enrich"]["failed"] == 1
+        assert row["status"] == "completed"
+
+    @pytest.mark.asyncio
+    async def test_a_batch_without_progress_stops_the_year(self, sb, monkeypatch):
+        _stub_letterboxdpy(monkeypatch)
+        bp = _Bpdiscord({2027: [_reply("details", 0, 9)]})
+        row = await _run_enrich(sb, bp)
+        assert len(bp.bodies) == 1
+        errors = [e for e in row["errors"] if e["phase"] == "tmdb_enrich"]
+        assert [e["item"] for e in errors] == ["year 2027"]
+        assert row["status"] == "completed"
+
+    @pytest.mark.asyncio
+    async def test_bpdiscord_error_is_recorded_and_the_job_completes(self, sb, monkeypatch):
+        _stub_letterboxdpy(monkeypatch)
+        bp = _Bpdiscord({2027: [httpx.Response(502, json={"error": "bad gateway"})]})
+        row = await _run_enrich(sb, bp)
+        assert row["status"] == "completed"
+        errors = [e for e in row["errors"] if e["phase"] == "tmdb_enrich"]
+        assert [e["item"] for e in errors] == ["year 2027"]
+        assert "502" in errors[0]["error"]
+
+    @pytest.mark.asyncio
+    async def test_each_diary_year_is_enriched(self, sb, monkeypatch):
+        _stub_letterboxdpy(monkeypatch)
+        bp = _Bpdiscord({2026: [_reply("done")], 2027: [_reply("done")]})
+        async with bp.client() as http:
+            await orchestrator.run(sb, JOB_ID, table="refresh_jobs", today=date(2027, 1, 1),
+                                   enrich=ENRICH, http=http)
+        assert [b["year"] for b in bp.bodies] == [2026, 2027]
+
+    @pytest.mark.asyncio
+    async def test_cancel_between_batches(self, sb, monkeypatch):
+        _stub_letterboxdpy(monkeypatch)
+
+        def cancel_then_reply():
+            sb.set_refresh_job_status(JOB_ID, "cancelled")
+            return _reply("details", 25, 50)
+
+        bp = _Bpdiscord({2027: [cancel_then_reply, _reply("done")]})
+        row = await _run_enrich(sb, bp)
+        assert row["status"] == "cancelled"
+        assert len(bp.bodies) == 1
+
+    @pytest.mark.asyncio
+    async def test_without_config_the_phase_is_skipped(self, sb, monkeypatch):
+        _stub_letterboxdpy(monkeypatch)
+        await orchestrator.run(sb, JOB_ID, table="refresh_jobs", today=MID_YEAR)
+        row = sb.get_refresh_job(JOB_ID)
+        assert row["status"] == "completed"
+        assert row["progress"]["tmdb_enrich"] == {"step": "skipped"}
+        assert "tmdb_enrich: skipped" in row["log_tail"]
