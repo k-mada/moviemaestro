@@ -19,12 +19,22 @@ def fetch_users(supabase: Client) -> list[str]:
         .select("lbusername")
         .execute()
     )
+    return _clean(resp.data)
+
+
+def fetch_discord_members(supabase: Client) -> list[str]:
+    """Usernames with is_discord = true, sorted and unique: the diary audience.
+
+    Non-Discord profiles count nowhere in Wrapped, so their diaries are never synced.
+    """
+    resp = supabase.table("Users").select("lbusername").eq("is_discord", True).execute()
+    return sorted(set(_clean(resp.data)))
+
+
+def _clean(rows: list[dict] | None) -> list[str]:
     cleaned: list[str] = []
-    for row in resp.data:
-        raw = row.get("lbusername")
-        if not raw:
-            continue
-        trimmed = raw.strip()
+    for row in rows or []:
+        trimmed = (row.get("lbusername") or "").strip()
         if trimmed:
             cleaned.append(trimmed)
     return cleaned

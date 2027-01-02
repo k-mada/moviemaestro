@@ -8,6 +8,7 @@ classification and the release-year fill.
 from __future__ import annotations
 
 import subprocess
+from datetime import date
 
 import pytest
 from letterboxdpy.core.exceptions import AccessDeniedError, PrivateRouteError
@@ -224,6 +225,38 @@ class TestFailures:
         assert result.entry_count == 2
         assert sb.tables["user_diary_entries"] == []
         assert sb.tables["user_diary_syncs"] == []
+
+
+class TestDefaultDiaryYears:
+    @pytest.mark.parametrize(
+        ("today", "years"),
+        [
+            (date(2027, 6, 1), [2027]),
+            (date(2027, 1, 1), [2026, 2027]),
+            (date(2027, 1, 31), [2026, 2027]),
+            (date(2027, 2, 1), [2027]),
+            (date(2027, 12, 31), [2027]),
+        ],
+    )
+    def test_current_year_plus_previous_in_january(self, today, years):
+        assert user_diary.default_diary_years(today) == years
+
+
+class TestFillReleaseYears:
+    def test_fills_only_null_and_plausible_years(self, sb):
+        sb.tables["Films"] = [
+            {"film_slug": "no-year", "release_year": None},
+            {"film_slug": "has-year", "release_year": 2000},
+            {"film_slug": "too-old", "release_year": None},
+        ]
+
+        filled = user_diary.fill_release_years(
+            sb, {"no-year": 2024, "has-year": 2024, "too-old": 1700, "not-in-films": 2024}
+        )
+
+        years = {r["film_slug"]: r["release_year"] for r in sb.tables["Films"]}
+        assert years == {"no-year": 2024, "has-year": 2000, "too-old": None}
+        assert filled == 1
 
 
 class TestBackfill:

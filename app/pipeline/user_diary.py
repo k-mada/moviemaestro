@@ -29,6 +29,7 @@ PAGE_SIZE = 50
 MAX_PAGES = 100
 UPSERT_BATCH = 500
 READ_PAGE = 1000
+SLUG_BATCH = 200
 
 
 class DiaryFormatError(Exception):
@@ -207,3 +208,38 @@ async def sync_member_year(
         ).execute()
     record_sync(supabase, lbusername, year, result)
     return result
+
+
+def default_diary_years(today: date) -> list[int]:
+    """The current year, plus the previous one in January, so entries logged late for
+    December are still picked up."""
+    if today.month == 1:
+        return [today.year - 1, today.year]
+    return [today.year]
+
+
+def fill_release_years(supabase: Client, release_years: dict[str, int]) -> int:
+    """Set Films.release_year from the diary only where it is still NULL."""
+    max_year = datetime.now(timezone.utc).year + 5
+    plausible = {s: y for s, y in release_years.items() if 1888 <= y <= max_year}
+    slugs = sorted(plausible)
+    filled = 0
+    for i in range(0, len(slugs), SLUG_BATCH):
+        resp = (
+            supabase.table("Films")
+            .select("film_slug")
+            .in_("film_slug", slugs[i : i + SLUG_BATCH])
+            .is_("release_year", "null")
+            .execute()
+        )
+        for row in resp.data or []:
+            slug = row["film_slug"]
+            updated = (
+                supabase.table("Films")
+                .update({"release_year": plausible[slug]})
+                .eq("film_slug", slug)
+                .is_("release_year", "null")
+                .execute()
+            )
+            filled += 1 if updated.data else 0
+    return filled
