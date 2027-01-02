@@ -41,3 +41,30 @@ def test_get_settings_is_cached(monkeypatch):
     b = get_settings()
     assert a is b
     get_settings.cache_clear()
+
+
+def _base_env(monkeypatch):
+    monkeypatch.setenv("SUPABASE_URL", "https://x.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "k")
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "s")
+
+
+@pytest.mark.parametrize("raw", ["", "   "])
+def test_empty_bpdiscord_url_means_unset(monkeypatch, raw):
+    _base_env(monkeypatch)
+    monkeypatch.setenv("BPDISCORD_URL", raw)
+    assert Settings().bpdiscord_url is None
+
+
+def test_bpdiscord_url_is_kept_as_given(monkeypatch):
+    _base_env(monkeypatch)
+    monkeypatch.setenv("BPDISCORD_URL", "http://127.0.0.1:3001")
+    assert Settings().bpdiscord_url == "http://127.0.0.1:3001"
+
+
+@pytest.mark.parametrize("bad", ["http://127.0.0.1:30o1", "127.0.0.1:3001", "ftp://bp.example"])
+def test_invalid_bpdiscord_url_fails_at_startup(monkeypatch, bad):
+    _base_env(monkeypatch)
+    monkeypatch.setenv("BPDISCORD_URL", bad)
+    with pytest.raises(ValidationError):
+        Settings()

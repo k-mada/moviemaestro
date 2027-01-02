@@ -219,7 +219,7 @@ def test_enrich_config_from_settings(client, spy_run, monkeypatch): ...  # BPDIS
   - details: `planEnrichment(year).tmdbIds` minus `skipIds`. When the list has items, take the first `limit`, run `enrichOne` with concurrency 5, and set `remaining = list.length - batch.length`.
   - dates: else, `planReleaseDates(year)` minus `skipIds`, with `refreshDatesOne`.
   - done: else, `{ step: "done", processed: 0, remaining: 0 }`.
-- HTTP: `POST /api/internal/enrich-films`, body `{ year, limit?, skip_ids? }`, 200 `{ step, processed, not_on_tmdb, failures: [{ tmdb_id, error }], remaining }`. `processed` = ids in this batch handled without an error (it includes `not_on_tmdb`); failed ids are only in `failures`. The worker stops a year when `processed` is 0 and `failures` is empty, 400 on bad input, 401 on a bad secret, 500 if `TMDB_READ_API_TOKEN` is missing.
+- HTTP: `POST /api/internal/enrich-films`, body `{ year, limit?, skip_ids? }`, 200 `{ step, processed, not_on_tmdb, failures: [{ tmdb_id, error }], remaining }`. `processed` = ids in this batch handled without an error (it includes `not_on_tmdb`); failed ids are only in `failures`. The worker stops a year when `processed` is 0 and `failures` is empty, or when `remaining` does not fall between two batches of the same step, so the endpoint must not give back an id it handled without an error, 400 on bad input, 401 on a bad secret, 500 if `TMDB_READ_API_TOKEN` is missing.
 - Do not call `setTmdbTimeout` in the handler. It is global to the process, and it would change the interactive actor-graph calls.
 
 - [ ] **Step 1: Write the failing tests**

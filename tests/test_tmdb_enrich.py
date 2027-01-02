@@ -90,3 +90,20 @@ async def test_enrich_year_wraps_http_errors():
     async with _client(lambda r: httpx.Response(502)) as client:
         with pytest.raises(EnrichError, match="502"):
             [b async for b in enrich_year(client, CONFIG, 2026)]
+
+
+async def test_enrich_year_raises_when_remaining_stops_going_down():
+    replies = [_reply("details", 1, remaining=0), _reply("details", 1, remaining=0)]
+    bodies: list[dict] = []
+    async with _client(_scripted(replies, bodies)) as client:
+        with pytest.raises(EnrichError, match="no progress"):
+            [b async for b in enrich_year(client, CONFIG, 2026)]
+    assert len(bodies) == 2
+
+
+async def test_enrich_year_allows_remaining_to_reset_on_a_new_step():
+    replies = [_reply("details", 25, remaining=0), _reply("dates", 25, remaining=10),
+               _reply("dates", 10, remaining=0), _reply("done")]
+    async with _client(_scripted(replies, [])) as client:
+        steps = [b.step async for b in enrich_year(client, CONFIG, 2026)]
+    assert steps == ["details", "dates", "dates", "done"]

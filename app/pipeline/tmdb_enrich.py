@@ -72,6 +72,7 @@ async def enrich_year(
     """Yields each batch for `year` until bpdiscord reports `done`. Failed ids go back
     as skip_ids, so none is asked for twice."""
     skip_ids: list[int] = []
+    previous: EnrichBatch | None = None
     while True:
         try:
             batch = await post_enrich_batch(http, config, year, skip_ids)
@@ -81,5 +82,13 @@ async def enrich_year(
         yield batch
         if batch.step == "done":
             return
-        if batch.processed == 0 and not batch.failures:
+        # Ids handled without an error can stay eligible (a planner bug on the
+        # bpdiscord side); a step whose remaining count stops falling never ends.
+        stalled = (
+            previous is not None
+            and previous.step == batch.step
+            and batch.remaining >= previous.remaining
+        )
+        if stalled or (batch.processed == 0 and not batch.failures):
             raise EnrichError(f"no progress in step {batch.step}")
+        previous = batch
