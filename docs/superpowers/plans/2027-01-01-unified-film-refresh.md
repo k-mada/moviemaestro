@@ -40,13 +40,14 @@
 
 **Files:**
 - Modify: `app/pipeline/users.py` (add `fetch_discord_members`)
-- Modify: `app/pipeline/user_diary.py` (receive `fill_release_years`, add `default_diary_years`)
+- Modify: `app/pipeline/user_diary.py` (add `default_diary_years`)
+- Modify: `app/pipeline/backfill_years.py` (receive `fill_release_years`; it uses the module's `MIN_YEAR` and `_max_year()`)
 - Modify: `app/pipeline/diary_backfill.py` (delete `discord_members` and `fill_release_years`, import them)
 - Test: `tests/test_user_diary.py`, `tests/test_pipeline_leaves.py`
 
 **Interfaces:**
 - Produces: `fetch_discord_members(supabase: Client) -> list[str]`: sorted, trimmed, unique `lbusername` where `is_discord`.
-- Produces: `fill_release_years(supabase: Client, release_years: dict[str, int]) -> int`: moved without a change.
+- Produces: `backfill_years.fill_release_years(supabase: Client, release_years: dict[str, int]) -> int`: moved; same behavior.
 - Produces: `default_diary_years(today: date) -> list[int]`: ascending.
 
 - [ ] **Step 1: Write the failing tests**
@@ -66,7 +67,7 @@ def test_fetch_discord_members_only_discord_trimmed(sb):
     assert fetch_discord_members(sb) == ["alice", "bob"]
 ```
 
-Move the existing `fill_release_years` tests (if any) from the backfill tests to `test_user_diary.py` and change only the import.
+Add a direct `fill_release_years` test to `tests/test_backfill_years.py` (NULL-only, implausible year dropped).
 
 - [ ] **Step 2: Run the tests.** `uv run pytest tests/test_user_diary.py tests/test_pipeline_leaves.py -v`. Expected: FAIL (ImportError).
 - [ ] **Step 3: Implement.** Move the code. Change `diary_backfill.run` to call `fetch_discord_members`.
@@ -121,7 +122,7 @@ async def test_per_user_run_has_no_diary_phases(sb, monkeypatch):
 ```
 
 - [ ] **Step 2: Run the tests.** `uv run pytest tests/test_orchestrator.py -v`. Expected: the new tests FAIL.
-- [ ] **Step 3: Implement** `_phase_diary_sync(state, supabase, years) -> dict[str, int]` (returns the merged `release_years`) and `_phase_release_years(state, supabase, release_years) -> None`. Check for cancel before each member-year. Catch `letterboxd_throttle.is_block_error` and raise `JobBlocked("diary_sync", e)`. Record `failed` and `suspect_empty` with `state.add_error("diary_sync", f"{u}/{y}", result.error)`. Use the error pattern of `diary_backfill._sync_or_record_failure` so that a DB error for one member does not stop the phase. Put a `try` around `fill_release_years`: on an exception, call `add_error("release_years", "all", e)`.
+- [ ] **Step 3: Implement** `_phase_diary_sync(state, supabase, years) -> dict[str, int]` (returns the merged `release_years`) and `_phase_release_years(state, supabase, release_years) -> None`. Check for cancel before each member-year. Catch `letterboxd_throttle.is_block_error` and raise `JobBlocked("diary_sync", e)`. Record `failed` and `suspect_empty` with `state.add_error("diary_sync", f"{u}/{y}", result.error)`. Wrap each synchronous supabase call (`fetch_discord_members`, `fill_release_years`) in `asyncio.to_thread`. Use the error pattern of `diary_backfill._sync_or_record_failure` so that a DB error for one member does not stop the phase. Put a `try` around `fill_release_years`: on an exception, call `add_error("release_years", "all", e)`.
 - [ ] **Step 4: Run the full suite.** `uv run pytest`. Expected: PASS, and the old orchestrator tests do not change.
 - [ ] **Step 5: Commit** `feat(orchestrator): sync diary years and fill release years in the bulk refresh`.
 

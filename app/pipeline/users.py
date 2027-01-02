@@ -23,10 +23,7 @@ def fetch_users(supabase: Client) -> list[str]:
 
 
 def fetch_discord_members(supabase: Client) -> list[str]:
-    """Usernames with is_discord = true, sorted and unique: the diary audience.
-
-    Non-Discord profiles count nowhere in Wrapped, so their diaries are never synced.
-    """
+    """Non-Discord profiles count nowhere in Wrapped, so their diaries are never synced."""
     resp = supabase.table("Users").select("lbusername").eq("is_discord", True).execute()
     return sorted(set(_clean(resp.data)))
 

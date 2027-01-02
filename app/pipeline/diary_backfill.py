@@ -27,9 +27,10 @@ from letterboxdpy.core.exceptions import ResourceNotFoundError
 from supabase import Client
 
 from app.pipeline import letterboxd_throttle
+from app.pipeline.backfill_years import fill_release_years
 from app.pipeline.film_ratings import scrape_and_upsert_film, tombstone_film
 from app.pipeline.missing import get_missing_film_slugs
-from app.pipeline.user_diary import SyncResult, fill_release_years, record_sync, sync_member_year
+from app.pipeline.user_diary import SyncResult, record_sync, sync_member_year
 from app.pipeline.users import fetch_discord_members
 
 log = logging.getLogger("moviemaestro.diary_backfill")
@@ -47,7 +48,6 @@ class BackfillReport:
     blocked: bool = False
 
 
-
 async def _scrape_missing_films(supabase: Client, report: BackfillReport) -> None:
     for slug in await asyncio.to_thread(get_missing_film_slugs, supabase):
         try:
@@ -60,7 +60,6 @@ async def _scrape_missing_films(supabase: Client, report: BackfillReport) -> Non
             if letterboxd_throttle.is_block_error(e):
                 raise
             report.film_failures.append(f"{slug}: {type(e).__name__}: {e}")
-
 
 
 async def _sync_or_record_failure(

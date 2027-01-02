@@ -29,13 +29,6 @@ class TestFetchUsers:
         assert sorted(result) == ["alice", "bob", "guest"]
 
 
-class TestFetchDiscordMembers:
-    def test_only_discord_members_sorted_trimmed_unique(self, sb):
-        sb.insert_users("bob", " alice ", "alice", "", is_discord=True)
-        sb.insert_users("guest", is_discord=False)
-        sb.tables["Users"].append({"lbusername": None, "is_discord": True})
-        assert fetch_discord_members(sb) == ["alice", "bob"]
-
     def test_empty_table_returns_empty_list(self, sb):
         assert fetch_users(sb) == []
 
@@ -61,6 +54,17 @@ class TestFetchDiscordMembers:
         ])
         result = fetch_users(sb)
         assert result == ["alice"]
+
+
+class TestFetchDiscordMembers:
+    def test_only_discord_members_sorted_trimmed_unique(self, sb):
+        sb.insert_users("bob", " alice ", "alice", "", is_discord=True)
+        sb.insert_users("guest", is_discord=False)
+        sb.tables["Users"].append({"lbusername": None, "is_discord": True})
+        assert fetch_discord_members(sb) == ["alice", "bob"]
+
+    def test_empty_table_returns_empty_list(self, sb):
+        assert fetch_discord_members(sb) == []
 
 
 # ---------- missing ----------

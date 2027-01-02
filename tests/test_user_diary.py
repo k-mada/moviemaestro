@@ -242,23 +242,6 @@ class TestDefaultDiaryYears:
         assert user_diary.default_diary_years(today) == years
 
 
-class TestFillReleaseYears:
-    def test_fills_only_null_and_plausible_years(self, sb):
-        sb.tables["Films"] = [
-            {"film_slug": "no-year", "release_year": None},
-            {"film_slug": "has-year", "release_year": 2000},
-            {"film_slug": "too-old", "release_year": None},
-        ]
-
-        filled = user_diary.fill_release_years(
-            sb, {"no-year": 2024, "has-year": 2024, "too-old": 1700, "not-in-films": 2024}
-        )
-
-        years = {r["film_slug"]: r["release_year"] for r in sb.tables["Films"]}
-        assert years == {"no-year": 2024, "has-year": 2000, "too-old": None}
-        assert filled == 1
-
-
 class TestBackfill:
     async def test_runs_discord_members_only_and_stops_on_a_block(self, sb, diary):
         pages, calls = diary

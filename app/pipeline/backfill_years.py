@@ -33,6 +33,9 @@ def _max_year() -> int:
     return datetime.now(timezone.utc).year + 5
 
 
+SLUG_BATCH = 200
+
+
 @dataclass
 class BackfillResult:
     processed: int
@@ -134,3 +137,34 @@ async def run_batch(
         failures=failures,
         next_after_slug=next_after_slug,
     )
+
+
+
+def fill_release_years(supabase: Client, release_years: dict[str, int]) -> int:
+    """Set Films.release_year from already-known years (e.g. the diary) only where it is NULL.
+
+    Returns the number of rows filled. Implausible years are dropped.
+    """
+    max_year = _max_year()
+    plausible = {s: y for s, y in release_years.items() if MIN_YEAR <= y <= max_year}
+    slugs = sorted(plausible)
+    filled = 0
+    for i in range(0, len(slugs), SLUG_BATCH):
+        resp = (
+            supabase.table("Films")
+            .select("film_slug")
+            .in_("film_slug", slugs[i : i + SLUG_BATCH])
+            .is_("release_year", "null")
+            .execute()
+        )
+        for row in resp.data or []:
+            slug = row["film_slug"]
+            updated = (
+                supabase.table("Films")
+                .update({"release_year": plausible[slug]})
+                .eq("film_slug", slug)
+                .is_("release_year", "null")
+                .execute()
+            )
+            filled += 1 if updated.data else 0
+    return filled
